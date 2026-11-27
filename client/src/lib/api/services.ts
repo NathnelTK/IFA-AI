@@ -1,4 +1,5 @@
 import { api } from './client';
+import type { EducatorProfileDraft, OrganizationPageDraft, OrganizationSiteDraft, WorkspacePresence } from '$lib/publicPresence';
 import type {
 	AssignmentDto,
 	AssignmentSubmissionDto,
@@ -120,29 +121,33 @@ export const workspacesApi = {
 		'/api/workspaces/applications/organization', body),
 	submitApplication: (id: string) => api.post<{ id: string; status: string }>(`/api/workspaces/applications/${id}/submit`),
 	acceptInvitation: (token: string) => api.post<{ workspaceId: string }>('/api/workspaces/invitations/accept', { token }),
+	previewInvitation: (token: string) => api.get<{ email: string; role: string; customMessage: string; expiresAt: string; workspaceName: string }>('/api/workspaces/invitations/preview', { token }),
 	members: (workspaceId: string) => api.get<{
 		members: Array<{ id: string; accountId: string; role: string; state: string; name: string; email: string; avatarUrl?: string }>;
-		pendingInvitations: Array<{ id: string; email: string; role: string; createdAt: string; expiresAt: string }>;
+		pendingInvitations: Array<{ id: string; email: string; role: string; customMessage: string; courseIds: string; createdAt: string; expiresAt: string }>;
 	}>(`/api/workspaces/${workspaceId}/members`),
-	invite: (workspaceId: string, email: string, role: 'Admin' | 'Instructor') =>
-		api.post(`/api/workspaces/${workspaceId}/invitations`, { email, role }),
+	invite: (workspaceId: string, body: { email: string; role: 'Admin' | 'Instructor'; customMessage?: string; courseIds?: string[] }) =>
+		api.post<{ id: string; email: string; role: string; expiresAt: string; inviteUrl: string }>(`/api/workspaces/${workspaceId}/invitations`, body),
 	revokeMember: (workspaceId: string, membershipId: string) =>
 		api.delete<void>(`/api/workspaces/${workspaceId}/members/${membershipId}`)
 };
 
 export const siteManagementApi = {
-	saveEducatorProfile: (workspaceId: string, body: Record<string, unknown>) =>
-		api.put(`/api/site-management/workspaces/${workspaceId}/educator-profile`, body),
+	presence: (workspaceId: string) => api.get<WorkspacePresence>(`/api/site-management/workspaces/${workspaceId}/presence`),
+	saveEducatorProfile: (workspaceId: string, body: Omit<EducatorProfileDraft, 'isPublished'>) =>
+		api.put<EducatorProfileDraft>(`/api/site-management/workspaces/${workspaceId}/educator-profile`, body),
 	publishEducatorProfile: (workspaceId: string) =>
 		api.post<void>(`/api/site-management/workspaces/${workspaceId}/educator-profile/publish`),
-	saveOrganizationSite: (workspaceId: string, body: Record<string, unknown>) =>
-		api.put(`/api/site-management/workspaces/${workspaceId}/organization-site`, body),
-	saveOrganizationPage: (workspaceId: string, body: Record<string, unknown>) =>
+	unpublishEducatorProfile: (workspaceId: string) =>
+		api.post<void>(`/api/site-management/workspaces/${workspaceId}/educator-profile/unpublish`),
+	saveOrganizationSite: (workspaceId: string, body: Omit<OrganizationSiteDraft, 'isPublished'>) =>
+		api.put<OrganizationSiteDraft>(`/api/site-management/workspaces/${workspaceId}/organization-site`, body),
+	saveOrganizationPage: (workspaceId: string, body: OrganizationPageDraft) =>
 		api.put(`/api/site-management/workspaces/${workspaceId}/organization-site/pages`, body),
 	publishOrganizationSite: (workspaceId: string) =>
 		api.post<void>(`/api/site-management/workspaces/${workspaceId}/organization-site/publish`),
 	addDomain: (workspaceId: string, host: string) =>
-		api.post(`/api/site-management/workspaces/${workspaceId}/domains`, { host }),
+		api.post<{ dns: { txtName: string; txtValue: string; cnameName: string; cnameValue: string } }>(`/api/site-management/workspaces/${workspaceId}/domains`, { host }),
 	addExternalWebsite: (workspaceId: string, url: string) =>
 		api.post(`/api/site-management/workspaces/${workspaceId}/external-websites`, { url })
 };
@@ -382,7 +387,7 @@ export const healthApi = {
 
 export const educatorApi = {
 	projects: () => api.get<EducatorProjectDto[]>('/api/educator/projects'),
-	createProject: (body: { title: string; description: string }) =>
+	createProject: (body: { title: string; description: string; workspaceId?: string }) =>
 		api.post<EducatorProjectDto>('/api/educator/projects', body),
 	project: (id: string) => api.get<EducatorProjectDetailDto>(`/api/educator/projects/${id}`),
 	updateProject: (id: string, body: { title?: string; description?: string }) =>
@@ -431,7 +436,7 @@ export const educatorApi = {
 	updateModule: (
 		courseId: string,
 		moduleId: string,
-		body: { title?: string; description?: string; lessons?: Array<{ id: string; title: string; content: string; order: number; readingTimeMinutes: number; youTubeVideoId?: string | null }> }
+		body: { title?: string; description?: string; lessons?: Array<{ id: string; title: string; content: string; order: number; readingTimeMinutes: number; youTubeVideoId?: string | null; videoUrl?: string | null; captionUrl?: string | null; transcriptText?: string; transcriptLanguage?: string }> }
 	) => api.put<unknown>(`/api/educator/courses/${courseId}/modules/${moduleId}`, body),
 	aiUpdateModule: (courseId: string, moduleId: string, instruction: string) =>
 		api.post<unknown>(`/api/educator/courses/${courseId}/modules/${moduleId}/ai-update`, { instruction }),
@@ -463,9 +468,14 @@ export const educatorApi = {
 	templates: () => api.get<CourseTemplateDto[]>('/api/educator/templates'),
 	createManualCourse: (body: {
 		title: string;
+		workspaceId?: string;
 		description?: string;
 		category?: string;
 		targetAudience?: string;
+		coverImageUrl?: string;
+		isPaid?: boolean;
+		priceAmount?: number;
+		currency?: string;
 		estimatedDuration?: string;
 		templateId?: string;
 		accentColor?: string;
@@ -591,24 +601,37 @@ export const studioCoursesApi = {
 		slug?: string;
 		coverImageUrl?: string;
 		isPublished: boolean;
+		isArchived?: boolean;
 	}>>('/api/studio/courses', workspaceId ? { workspaceId } : undefined),
 	get: (id: string) => api.get<{
 		project: Record<string, unknown>;
 		course: Record<string, unknown>;
 		jobs: Array<Record<string, unknown>>;
 	}>(`/api/studio/courses/${id}`),
+	status: (id: string) => api.get<{
+		id: string; courseId: string; title: string; state: string; failureDetail?: string; version: number;
+	}>(`/api/studio/courses/${id}/status`),
 	create: (body: {
 		mode: 'Manual' | 'Prompt' | 'Materials' | 'Template' | 'Voice';
+		clientRequestId?: string;
 		workspaceId?: string;
 		title?: string;
 		description?: string;
 		prompt?: string;
 		category?: string;
 		targetAudience?: string;
+		level?: string;
+		visibility?: string;
+		coverImageUrl?: string;
+		coverAssetId?: string;
+		isPaid?: boolean;
+		priceAmount?: number;
+		currency?: string;
+		designPreset?: string;
 		learningObjectives?: string[];
 		templateId?: string;
 		sourceUrls?: string[];
-		materialModules?: Array<{ moduleKey: string; title: string; sourceUrls: string[] }>;
+		materialModules?: Array<{ moduleKey: string; title: string; sourceUrls: string[]; assetIds: string[] }>;
 	}) => api.post<{
 		id: string;
 		courseId: string;
@@ -618,13 +641,17 @@ export const studioCoursesApi = {
 		title: string;
 		slug: string;
 	}>('/api/studio/courses', body),
+	discovery: (message: string, history: Array<{ role: 'user' | 'assistant'; content: string }>) =>
+		api.post<{ reply: string }>('/api/studio/courses/discovery', { message, history }),
 	analyze: (id: string) => api.post<{ id: string; state: string; jobId: string }>(`/api/studio/courses/${id}/analyze`),
 	approve: (id: string) => api.post<{ id: string; state: string; jobId: string }>(`/api/studio/courses/${id}/approve`),
 	retry: (id: string) => api.post<{ id: string; state: string; jobId: string }>(`/api/studio/courses/${id}/retry`),
 	attachAssetSource: (id: string, assetId: string, module?: { moduleKey: string; title: string }) => {
 		const query = module ? `?${new URLSearchParams({ moduleKey: module.moduleKey, moduleTitle: module.title })}` : '';
 		return api.post(`/api/studio/courses/${id}/sources/assets/${assetId}${query}`);
-	}
+	},
+	archive: (id: string) => api.post<void>(`/api/studio/courses/${id}/archive`),
+	restore: (id: string) => api.delete<void>(`/api/studio/courses/${id}/archive`)
 };
 
 /* ------------------------------------------------------------------ */

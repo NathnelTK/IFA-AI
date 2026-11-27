@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using IFA.Application.Common.Interfaces;
@@ -27,6 +28,7 @@ namespace IFA.API.Controllers
         private readonly FeatureOptions _features;
         private readonly TimeProvider _timeProvider;
         private readonly ICourseReleaseService _releases;
+        private readonly ILlmGateway _llmGateway;
 
         public StudioCoursesController(
             IApplicationDbContext db,
@@ -34,7 +36,8 @@ namespace IFA.API.Controllers
             IAuthoringWorkspaceService workspaces,
             IOptions<FeatureOptions> features,
             TimeProvider timeProvider,
-            ICourseReleaseService releases)
+            ICourseReleaseService releases,
+            ILlmGateway llmGateway)
         {
             _db = db;
             _authorization = authorization;
@@ -42,6 +45,7 @@ namespace IFA.API.Controllers
             _features = features.Value;
             _timeProvider = timeProvider;
             _releases = releases;
+            _llmGateway = llmGateway;
         }
 
         public sealed class CreateDraftRequest
@@ -49,6 +53,7 @@ namespace IFA.API.Controllers
             [Required, StringLength(16)]
             public string Mode { get; set; } = "Manual";
             public Guid? WorkspaceId { get; set; }
+            public Guid? ClientRequestId { get; set; }
             [StringLength(200)]
             public string Title { get; set; } = string.Empty;
             [StringLength(5000)]
@@ -59,6 +64,14 @@ namespace IFA.API.Controllers
             public string Category { get; set; } = "General";
             [StringLength(300)]
             public string TargetAudience { get; set; } = "All Learners";
+            [StringLength(32)] public string Level { get; set; } = "Beginner";
+            [StringLength(16)] public string Visibility { get; set; } = "Private";
+            [StringLength(2000)] public string? CoverImageUrl { get; set; }
+            public Guid? CoverAssetId { get; set; }
+            public bool IsPaid { get; set; }
+            [Range(0, 100000000)] public decimal PriceAmount { get; set; }
+            [StringLength(8)] public string Currency { get; set; } = "ETB";
+            [StringLength(32)] public string DesignPreset { get; set; } = "WitforgeClassic";
             [MaxLength(30)]
             public List<string> LearningObjectives { get; set; } = [];
             [StringLength(100)]
@@ -77,6 +90,8 @@ namespace IFA.API.Controllers
             public string Title { get; set; } = string.Empty;
             [MaxLength(20)]
             public List<string> SourceUrls { get; set; } = [];
+            [MaxLength(20)]
+            public List<Guid> AssetIds { get; set; } = [];
         }
 
         [HttpGet]
@@ -84,10 +99,17 @@ namespace IFA.API.Controllers
         {
             if (!_features.UnifiedAuthoring) return NotFound();
             var accountId = await GetCurrentLearnerIdAsync(_db);
-            if (workspaceId.HasValue && !await _authorization.CanManageWorkspaceAsync(accountId, workspaceId.Value, cancellationToken))
+            if (workspaceId.HasValue && !await _authorization.CanManageWorkspaceAsync(accountId, workspaceId.Value, cancellationToken)
+                && !(await _authorization.HasAccountRoleAsync(accountId, AccountRoleKind.Educator, cancellationToken)
+                    && await (from member in _db.WorkspaceMemberships
+                              join workspace in _db.EducatorWorkspaces on member.WorkspaceId equals workspace.Id
+                              where workspace.Id == workspaceId.Value && workspace.Type == EducatorWorkspaceType.Organization && workspace.Status == EducatorWorkspaceStatus.Verified
+                                  && member.AccountId == accountId && member.Role == WorkspaceMembershipRole.Instructor && member.State == WorkspaceMembershipState.Active
+                              select member.Id).AnyAsync(cancellationToken)))
             {
                 return Forbid();
             }
+            // Instructors see only assigned courses, even when filtering by their active workspace.
             var courseIds = await _authorization.GetManageableCourseIdsAsync(accountId, cancellationToken);
             var projects = await _db.AuthoringProjects
                 .Where(project => courseIds.Contains(project.CourseId)
@@ -100,15 +122,16 @@ namespace IFA.API.Controllers
                         project.Id,
                         project.WorkspaceId,
                         project.CourseId,
-                        project.Mode,
-                        project.State,
+                        Mode = project.Mode.ToString(),
+                        State = project.State.ToString(),
                         project.UpdatedAt,
                         project.Version,
                         course.Title,
                         course.Description,
                         course.Slug,
                         course.CoverImageUrl,
-                        course.IsPublished
+                        course.IsPublished,
+                        course.IsArchived
                     })
                 .OrderByDescending(item => item.UpdatedAt)
                 .ToListAsync(cancellationToken);
@@ -134,6 +157,20 @@ namespace IFA.API.Controllers
                 .OrderByDescending(job => job.CreatedAt)
                 .ToListAsync(cancellationToken);
             return Ok(new { project, course, jobs });
+        }
+
+        [HttpGet("{id:guid}/status")]
+        public async Task<IActionResult> Status(Guid id, CancellationToken cancellationToken)
+        {
+            if (!_features.UnifiedAuthoring) return NotFound();
+            var accountId = await GetCurrentLearnerIdAsync(_db);
+            var project = await _db.AuthoringProjects.AsNoTracking().Join(_db.Courses,
+                    draft => draft.CourseId, course => course.Id,
+                    (draft, course) => new { draft.Id, draft.CourseId, course.Title, draft.State, draft.FailureDetail, draft.Version })
+                .SingleOrDefaultAsync(item => item.Id == id || item.CourseId == id, cancellationToken);
+            if (project == null) return NotFound();
+            if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
+            return Ok(new { project.Id, project.CourseId, project.Title, State = project.State.ToString(), project.FailureDetail, project.Version });
         }
 
         [HttpPost]
@@ -172,29 +209,27 @@ namespace IFA.API.Controllers
             {
                 return BadRequest(new { message = "A generation prompt is required." });
             }
-            var materialModules = request.MaterialModules
-                .Where(module => !string.IsNullOrWhiteSpace(module.ModuleKey) && !string.IsNullOrWhiteSpace(module.Title))
-                .Select(module => new MaterialModuleRequest
-                {
-                    ModuleKey = module.ModuleKey.Trim(),
-                    Title = module.Title.Trim(),
-                    SourceUrls = module.SourceUrls
-                })
-                .ToList();
-            var moduleByUrl = materialModules
-                .SelectMany(module => module.SourceUrls.Select(url => new { Url = url.Trim(), Module = module }))
-                .Where(item => Uri.TryCreate(item.Url, UriKind.Absolute, out var uri)
-                    && uri.Scheme is "http" or "https"
-                    && string.IsNullOrEmpty(uri.UserInfo))
-                .GroupBy(item => item.Url, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(group => group.Key, group => group.First().Module, StringComparer.OrdinalIgnoreCase);
-            var sourceUrls = request.SourceUrls.Concat(moduleByUrl.Keys)
-                .Where(value => Uri.TryCreate(value, UriKind.Absolute, out var uri)
-                    && uri.Scheme is "http" or "https"
-                    && string.IsNullOrEmpty(uri.UserInfo))
-                .Select(value => value.Trim())
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var materialModules = request.MaterialModules;
+            if (materialModules.Any(module => module == null || string.IsNullOrWhiteSpace(module.ModuleKey) || string.IsNullOrWhiteSpace(module.Title)
+                    || (module.SourceUrls.Count == 0 && module.AssetIds.Count == 0))
+                || materialModules.Select(module => module.ModuleKey.Trim()).Distinct(StringComparer.Ordinal).Count() != materialModules.Count)
+                return BadRequest(new { message = "Each material module needs a unique key, a title, and at least one source." });
+            var sourceUrls = request.SourceUrls.Concat(materialModules.SelectMany(module => module.SourceUrls))
+                .Select(value => value?.Trim() ?? string.Empty).Distinct(StringComparer.Ordinal).ToList();
+            try
+            {
+                foreach (var url in sourceUrls) SourceIngestionService.ValidateSourceUri(url);
+            }
+            catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
+            var materialIds = materialModules.SelectMany(module => module.AssetIds).Distinct().ToList();
+            if (mode == AuthoringMode.Materials && sourceUrls.Count + materialIds.Count is < 1 or > 20)
+                return BadRequest(new { message = "Select between 1 and 20 distinct material links or uploads." });
+            if (mode != AuthoringMode.Materials && materialModules.Count > 0)
+                return BadRequest(new { message = "Module materials require Materials mode." });
+            if ((request.CoverAssetId.HasValue || materialIds.Count > 0) && !_features.AssetUploads) return NotFound();
+            if (request.CoverAssetId.HasValue && !string.IsNullOrWhiteSpace(request.CoverImageUrl))
+                return BadRequest(new { message = "Select either an uploaded cover or an external cover URL." });
+            if (request.ClientRequestId == Guid.Empty) return BadRequest(new { message = "Invalid create request ID." });
 
             Guid? workspaceId;
             try
@@ -210,18 +245,55 @@ namespace IFA.API.Controllers
                 return Conflict(new { message = "Unified authoring requires an active workspace." });
             }
 
+            await using var transaction = await CourseAccess.BeginMutationAsync(_db, cancellationToken);
+            string? creationFingerprint = null;
+            if (request.ClientRequestId is Guid clientRequestId)
+            {
+                creationFingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request, JsonOptions)));
+                var prior = await (from generation in _db.CourseGenerationRequests
+                                   join draft in _db.AuthoringProjects on generation.AuthoringProjectId equals draft.Id
+                                   join saved in _db.Courses on draft.CourseId equals saved.Id
+                                   where generation.Id == clientRequestId
+                                   select new { draft, saved.Title, saved.Slug, generation.ConstraintsJson }).SingleOrDefaultAsync(cancellationToken);
+                if (prior != null)
+                {
+                    using var constraints = JsonDocument.Parse(prior.ConstraintsJson);
+                    if (prior.draft.CreatedByAccountId != accountId || prior.draft.WorkspaceId != workspaceId
+                        || !constraints.RootElement.TryGetProperty("creationFingerprint", out var fingerprint) || fingerprint.GetString() != creationFingerprint)
+                        return Conflict(new { message = "This create request ID has already been used for a different draft." });
+                    return Ok(new { prior.draft.Id, prior.draft.CourseId, prior.draft.WorkspaceId, mode = prior.draft.Mode.ToString(), state = prior.draft.State.ToString(), prior.Title, prior.Slug });
+                }
+            }
+            var selectedIds = materialIds.ToList();
+            if (request.CoverAssetId is Guid coverId) selectedIds.Add(coverId);
+            if (selectedIds.Count > 0 && !await _authorization.CanManageWorkspaceAsync(accountId, workspaceId.Value, cancellationToken)) return Forbid();
+            var assets = await _db.Assets.Where(asset => selectedIds.Contains(asset.Id) && asset.WorkspaceId == workspaceId
+                    && asset.Status == AssetStatus.Clean && asset.CleanStorageKey != null && asset.CleanStorageKey != "")
+                .ToDictionaryAsync(asset => asset.Id, cancellationToken);
+            if (materialIds.Any(id => !assets.TryGetValue(id, out var asset) || asset.Purpose != "CourseMaterial")
+                || (request.CoverAssetId is Guid selectedCover && (!assets.TryGetValue(selectedCover, out var cover) || cover.Purpose != "CourseCover")))
+                return Conflict(new { message = "Only clean uploads from this workspace with the matching course material or cover purpose can be used." });
+
             var accountName = await _db.Learners
                 .Where(account => account.Id == accountId)
                 .Select(account => account.Name)
                 .SingleAsync(cancellationToken);
             var courseId = Guid.NewGuid();
             var now = UtcNow();
-            var title = FirstValue(request.Title, template?.Title, mode == AuthoringMode.Manual ? "Untitled course" : request.Prompt);
+            var title = FirstValue(request.Title, template?.Title, mode == AuthoringMode.Manual ? null : request.Prompt, "Untitled course");
             title = title[..Math.Min(title.Length, 200)];
             var description = FirstValue(request.Description, template?.Description, request.Prompt);
             description = description[..Math.Min(description.Length, 2000)];
             var category = FirstValue(request.Category, template?.Category, "General");
             var audience = FirstValue(request.TargetAudience, template?.TargetAudience, "All Learners");
+            var level = new[] { "Beginner", "Intermediate", "Advanced", "All Levels" }.Contains(request.Level) ? request.Level : "Beginner";
+            var visibility = new[] { "Public", "Unlisted", "Private" }.Contains(request.Visibility) ? request.Visibility : "Private";
+            if (!string.IsNullOrWhiteSpace(request.CoverImageUrl)
+                && (!Uri.TryCreate(request.CoverImageUrl, UriKind.Absolute, out var coverUri)
+                    || coverUri.Scheme is not ("http" or "https")
+                    || !string.IsNullOrEmpty(coverUri.UserInfo)))
+                return BadRequest(new { message = "Cover image URL must be a public HTTP or HTTPS URL." });
+            if (request.IsPaid && request.PriceAmount <= 0) return BadRequest(new { message = "Paid courses require a positive price." });
             if (objectives.Count == 0 && template != null) objectives = template.LearningObjectives.ToList();
             var course = new Course
             {
@@ -237,17 +309,26 @@ namespace IFA.API.Controllers
                 Category = category,
                 TargetAudience = audience,
                 LearningObjectives = objectives,
-                Level = template?.Level ?? "Beginner",
+                Level = template?.Level ?? level,
                 CompletionRule = template?.CompletionRule ?? "Complete every required lesson and pass required assessments.",
                 RequirePassingQuizzes = template?.RequirePassingQuizzes ?? true,
                 AccentColor = template?.AccentColor ?? "#1B3D2F",
                 ThemeMode = template?.ThemeMode ?? "pine",
                 ProviderName = accountName,
-                Visibility = "Private",
+                Visibility = visibility,
+                CoverAssetId = request.CoverAssetId,
+                CoverImageUrl = request.CoverAssetId.HasValue ? $"/api/assets/{request.CoverAssetId}/download" : request.CoverImageUrl?.Trim(),
+                CoverImageSource = request.CoverAssetId.HasValue ? "Upload" : null,
+                IsPaid = request.IsPaid,
+                PriceAmount = request.IsPaid ? request.PriceAmount : 0,
+                Currency = string.IsNullOrWhiteSpace(request.Currency) ? "ETB" : request.Currency.Trim().ToUpperInvariant(),
+                AppearanceJson = BuiltInAppearance(request.DesignPreset),
+                AppearanceVersion = request.DesignPreset == "WitforgeClassic" ? 0 : 1,
+                AppearanceUpdatedAt = request.DesignPreset == "WitforgeClassic" ? null : now,
                 IsPublished = false,
                 IsPublic = false,
                 ShareCode = Guid.NewGuid().ToString("N").ToUpperInvariant(),
-                ExternalMaterials = sourceUrls.Count > 0 ? string.Join(';', sourceUrls) : null,
+                ExternalMaterials = mode != AuthoringMode.Materials && sourceUrls.Count > 0 ? string.Join(';', sourceUrls) : null,
                 CreatedAt = now,
                 UpdatedAt = now
             };
@@ -265,7 +346,7 @@ namespace IFA.API.Controllers
             var initialState = mode switch
             {
                 AuthoringMode.Manual or AuthoringMode.Template => AuthoringProjectState.Reviewing,
-                AuthoringMode.Materials => AuthoringProjectState.Draft,
+                AuthoringMode.Materials => AuthoringProjectState.Analyzing,
                 _ => AuthoringProjectState.Generating
             };
             var project = new AuthoringProject
@@ -295,6 +376,7 @@ namespace IFA.API.Controllers
             };
             var generationRequest = new CourseGenerationRequest
             {
+                Id = request.ClientRequestId ?? Guid.NewGuid(),
                 AuthoringProjectId = project.Id,
                 Prompt = request.Prompt.Trim(),
                 Category = category,
@@ -302,14 +384,17 @@ namespace IFA.API.Controllers
                 LearningObjectivesJson = JsonSerializer.Serialize(objectives, JsonOptions),
                 ConstraintsJson = JsonSerializer.Serialize(new
                 {
+                    creationFingerprint,
                     templateSnapshot = template,
                     requestedTitle = request.Title,
                     requestedDescription = request.Description,
                     materialModules = materialModules.Select(module => new
                     {
-                        module.ModuleKey,
-                        module.Title,
-                        sourceCount = module.SourceUrls.Count
+                        moduleKey = module.ModuleKey.Trim(),
+                        title = module.Title.Trim(),
+                        sourceUrls = module.SourceUrls.Select(value => value.Trim()),
+                        module.AssetIds,
+                        sourceCount = module.SourceUrls.Count + module.AssetIds.Count
                     })
                 }, JsonOptions),
                 TemplateId = template?.Id,
@@ -318,7 +403,6 @@ namespace IFA.API.Controllers
                 UpdatedAt = now
             };
 
-            await using var transaction = await CourseAccess.BeginMutationAsync(_db, cancellationToken);
             _db.Add(course);
             _db.Add(project);
             _db.Add(legacyProject);
@@ -331,7 +415,12 @@ namespace IFA.API.Controllers
                 WorkspaceId = workspaceId,
                 CourseId = course.Id,
                 CorrelationId = HttpContext.TraceIdentifier,
-                MetadataJson = JsonSerializer.Serialize(new { Mode = mode.ToString(), ProjectId = project.Id }),
+                MetadataJson = JsonSerializer.Serialize(new
+                {
+                    Mode = mode.ToString(),
+                    ProjectId = project.Id,
+                    customCategory = IsStandardCategory(category) ? null : category
+                }),
                 OccurredAt = now
             });
             if (template != null)
@@ -356,14 +445,18 @@ namespace IFA.API.Controllers
             foreach (var url in sourceUrls)
             {
                 var sourceId = Guid.NewGuid();
+                var uri = new Uri(url);
+                var type = StudioMaterials.UrlType(uri);
+                var reference = StudioMaterials.IsReferenceUrl(uri);
                 _db.Add(new ProjectSource
                 {
                     Id = sourceId,
                     ProjectId = legacyProject.Id,
                     Url = url,
-                    Type = InferSourceType(url),
-                    Title = new Uri(url).Host,
-                    Status = "Pending",
+                    Type = type,
+                    Title = uri.Host,
+                    Status = reference ? "ReferenceOnly" : "Pending",
+                    Included = !reference,
                     CreatedAt = now
                 });
                 _db.Add(new AuthoringSource
@@ -373,16 +466,17 @@ namespace IFA.API.Controllers
                     LegacyProjectSourceId = sourceId,
                     Kind = AuthoringSourceKind.Url,
                     Locator = url,
-                    Status = "Pending",
-                    MetadataJson = moduleByUrl.TryGetValue(url, out var module)
-                        ? JsonSerializer.Serialize(new { module.ModuleKey, module.Title }, JsonOptions)
-                        : "{}",
+                    Status = reference ? "ReferenceOnly" : "Pending",
                     CreatedAt = now,
                     UpdatedAt = now
                 });
             }
 
-            if (mode is AuthoringMode.Prompt or AuthoringMode.Voice)
+            foreach (var assetId in materialIds)
+                await AddAssetSourceAsync(project, assets[assetId], accountId, null, null, now, cancellationToken);
+            if (request.CoverAssetId.HasValue) AddAssetReference(request.CoverAssetId.Value, course.Id, nameof(Course), "Cover", accountId, now);
+
+            if (mode is AuthoringMode.Prompt or AuthoringMode.Voice or AuthoringMode.Materials)
             {
                 _db.Add(new AuthoringJob
                 {
@@ -405,11 +499,76 @@ namespace IFA.API.Controllers
                 project.Id,
                 project.CourseId,
                 project.WorkspaceId,
-                project.Mode,
-                project.State,
+                Mode = project.Mode.ToString(),
+                State = project.State.ToString(),
                 course.Title,
                 course.Slug
             });
+        }
+
+        public sealed class DiscoveryMessage
+        {
+            [Required, RegularExpression("^(user|assistant)$")] public string Role { get; set; } = "user";
+            [Required, StringLength(4000)] public string Content { get; set; } = string.Empty;
+        }
+
+        public sealed class DiscoveryRequest
+        {
+            [Required, StringLength(4000)] public string Message { get; set; } = string.Empty;
+            [MaxLength(16)] public List<DiscoveryMessage> History { get; set; } = [];
+        }
+
+        [HttpPost("discovery")]
+        [EnableRateLimiting("generation")]
+        public async Task<IActionResult> Discovery([FromBody] DiscoveryRequest request, CancellationToken cancellationToken)
+        {
+            if (!_features.UnifiedAuthoring) return NotFound();
+            var accountId = await GetCurrentLearnerIdAsync(_db);
+            if (!await _authorization.HasAccountRoleAsync(accountId, AccountRoleKind.Educator, cancellationToken)) return Forbid();
+            var transcript = string.Join("\n", request.History.Select(message => $"{message.Role}: {message.Content.Trim()}"));
+            var reply = await _llmGateway.CompleteAsync(
+                "You are the Witforge educator course discovery assistant. Ask one concise, targeted question at a time about audience, prior knowledge, outcomes, depth, format, assessments, source material, accessibility, and evidence. Do not generate the course yet. When enough information is available, summarize the agreed course brief and end with READY_FOR_BLUEPRINT.",
+                $"Conversation so far:\n{transcript}\neducator: {request.Message.Trim()}\nRespond with the next useful question or final brief.",
+                LlmRole.Model2_Architect,
+                cancellationToken);
+            return Ok(new { reply });
+        }
+
+        [HttpPost("{id:guid}/archive")]
+        public async Task<IActionResult> Archive(Guid id, CancellationToken cancellationToken)
+        {
+            var accountId = await GetCurrentLearnerIdAsync(_db);
+            var projectId = await ResolveProjectIdAsync(id, cancellationToken);
+            if (!projectId.HasValue) return NotFound();
+            var project = await _db.AuthoringProjects.SingleAsync(candidate => candidate.Id == projectId.Value, cancellationToken);
+            if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
+            var course = await _db.Courses.SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
+            if (course.IsPublished) return Conflict(new { message = "Unpublish the course before archiving it." });
+            course.IsArchived = true;
+            course.ArchivedAt = UtcNow();
+            project.State = AuthoringProjectState.Archived;
+            project.UpdatedAt = UtcNow();
+            project.Version++;
+            await _db.SaveChangesAsync(cancellationToken);
+            return NoContent();
+        }
+
+        [HttpDelete("{id:guid}/archive")]
+        public async Task<IActionResult> Restore(Guid id, CancellationToken cancellationToken)
+        {
+            var accountId = await GetCurrentLearnerIdAsync(_db);
+            var projectId = await ResolveProjectIdAsync(id, cancellationToken);
+            if (!projectId.HasValue) return NotFound();
+            var project = await _db.AuthoringProjects.SingleAsync(candidate => candidate.Id == projectId.Value, cancellationToken);
+            if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
+            var course = await _db.Courses.SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
+            course.IsArchived = false;
+            course.ArchivedAt = null;
+            project.State = AuthoringProjectState.Reviewing;
+            project.UpdatedAt = UtcNow();
+            project.Version++;
+            await _db.SaveChangesAsync(cancellationToken);
+            return NoContent();
         }
 
         [HttpPost("{id:guid}/approve")]
@@ -434,7 +593,11 @@ namespace IFA.API.Controllers
                 .SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
             var modules = course.Modules.OrderBy(module => module.ModuleNumber).ToList();
             if (modules.Count == 0) return Conflict(new { message = "Add or generate a course outline before approval." });
-            if (modules.Any(module => module.Lessons.Any() || module.Quizzes.Any()))
+            // Material-only modules already have playable/downloadable lessons. Never append
+            // generated content to those (or overwrite educator edits in a mixed draft).
+            if (project.Mode == AuthoringMode.Materials)
+                modules = modules.Where(module => !module.Lessons.Any() && !module.Quizzes.Any()).ToList();
+            if (modules.Count == 0 || modules.Any(module => module.Lessons.Any() || module.Quizzes.Any()))
             {
                 project.State = AuthoringProjectState.Reviewing;
                 project.UpdatedAt = UtcNow();
@@ -506,20 +669,15 @@ namespace IFA.API.Controllers
             if (!projectId.HasValue) return NotFound();
             var project = await _db.AuthoringProjects.SingleAsync(candidate => candidate.Id == projectId.Value, cancellationToken);
             if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
-            var sources = await _db.AuthoringSources
-                .Where(source => source.AuthoringProjectId == project.Id)
-                .ToListAsync(cancellationToken);
-            if (sources.Count == 0 || sources.Any(source => source.Status != "Extracted"))
-            {
-                return Conflict(new { message = "All included sources must finish extraction before analysis." });
-            }
-            if (await _db.AuthoringJobs.AnyAsync(job =>
+            var active = await _db.AuthoringJobs.FirstOrDefaultAsync(job =>
                 job.AuthoringProjectId == project.Id
-                && (job.State == AuthoringJobState.Queued || job.State == AuthoringJobState.Running),
-                cancellationToken))
-            {
-                return Conflict(new { message = "An authoring job is already active." });
-            }
+                && (job.State == AuthoringJobState.Queued || job.State == AuthoringJobState.Running || job.State == AuthoringJobState.Waiting), cancellationToken);
+            if (active?.Kind == "AnalyzeSources") return Accepted(new { project.Id, state = project.State.ToString(), jobId = active.Id });
+            if (active != null || project.Mode != AuthoringMode.Materials || project.State != AuthoringProjectState.Draft
+                || await _db.Modules.AnyAsync(module => module.CourseId == project.CourseId, cancellationToken))
+                return Conflict(new { message = "Only a material draft without an outline can start analysis. Retry a failed job instead." });
+            if (!await _db.AuthoringSources.AnyAsync(source => source.AuthoringProjectId == project.Id, cancellationToken))
+                return Conflict(new { message = "Attach source material before starting analysis." });
 
             var now = UtcNow();
             var job = new AuthoringJob
@@ -551,6 +709,7 @@ namespace IFA.API.Controllers
             if (!projectId.HasValue) return NotFound();
             var project = await _db.AuthoringProjects.SingleAsync(candidate => candidate.Id == projectId.Value, cancellationToken);
             if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
+            if (project.State != AuthoringProjectState.Failed) return Conflict(new { message = "Only failed jobs can be retried." });
             var job = await _db.AuthoringJobs
                 .Where(candidate => candidate.AuthoringProjectId == project.Id && candidate.State == AuthoringJobState.Failed)
                 .OrderByDescending(candidate => candidate.UpdatedAt)
@@ -558,6 +717,32 @@ namespace IFA.API.Controllers
             if (job == null) return Conflict(new { message = "There is no failed authoring job to retry." });
             var now = UtcNow();
             job.State = AuthoringJobState.Queued;
+            job.AttemptCount = 0;
+            if (job.Kind == "AnalyzeSources")
+            {
+                if (await _db.Modules.AnyAsync(module => module.CourseId == project.CourseId, cancellationToken))
+                    return Conflict(new { message = "The course already has an outline; no edits were overwritten." });
+                var assetIds = _db.AuthoringSources.Where(source => source.AuthoringProjectId == project.Id && source.AssetId.HasValue)
+                    .Select(source => source.AssetId!.Value);
+                foreach (var asset in await _db.Assets.Where(asset => assetIds.Contains(asset.Id) && asset.WorkspaceId == project.WorkspaceId
+                             && asset.Purpose == "CourseMaterial" && asset.Status == AssetStatus.Clean && asset.CleanStorageKey != null).ToListAsync(cancellationToken))
+                    await EnsureExtractionAsync(asset, now, cancellationToken);
+            }
+            else if (job.Kind == "GenerateModules")
+            {
+                var failed = await _db.GenerationJobs.Where(child => child.AuthoringJobId == job.Id && child.Status == GenerationJob.FailedStatus).ToListAsync(cancellationToken);
+                if (failed.Count == 0) return Conflict(new { message = "There are no failed modules to retry." });
+                foreach (var child in failed)
+                {
+                    child.Status = GenerationJob.QueuedStatus;
+                    child.AttemptCount = 0;
+                    child.AvailableAt = now;
+                    child.CompletedAt = null;
+                    child.ErrorCode = null;
+                    child.Error = null;
+                }
+                job.State = AuthoringJobState.Waiting;
+            }
             job.AvailableAt = now;
             job.ErrorCode = null;
             job.ErrorDetail = null;
@@ -624,10 +809,11 @@ namespace IFA.API.Controllers
             if (asset == null
                 || asset.WorkspaceId != project.WorkspaceId
                 || asset.Purpose != "CourseMaterial"
-                || asset.Status != AssetStatus.Clean)
+                || asset.Status != AssetStatus.Clean || string.IsNullOrWhiteSpace(asset.CleanStorageKey))
             {
                 return Conflict(new { message = "Only a clean course material from this workspace can be attached." });
             }
+            if (asset.OwnerAccountId != accountId && !await _authorization.CanManageWorkspaceAsync(accountId, project.WorkspaceId, cancellationToken)) return Forbid();
             if (await _db.AuthoringSources.AnyAsync(source =>
                 source.AuthoringProjectId == project.Id && source.AssetId == asset.Id,
                 cancellationToken))
@@ -635,17 +821,31 @@ namespace IFA.API.Controllers
                 return NoContent();
             }
 
+            if (project.Mode != AuthoringMode.Materials || project.State is not (AuthoringProjectState.Draft or AuthoringProjectState.Failed)
+                || await _db.Modules.AnyAsync(module => module.CourseId == project.CourseId, cancellationToken))
+                return Conflict(new { message = "Sources cannot be changed after analysis starts or an outline is created." });
+            if (await _db.AuthoringSources.CountAsync(source => source.AuthoringProjectId == project.Id, cancellationToken) >= 20)
+                return BadRequest(new { message = "Use at most 20 material sources per draft." });
             var now = UtcNow();
-            var derivative = await _db.AssetDerivatives.SingleOrDefaultAsync(candidate =>
-                candidate.AssetId == asset.Id && candidate.Kind == "ExtractedText",
-                cancellationToken);
-            _db.Add(new AuthoringSource
+            var status = await AddAssetSourceAsync(project, asset, accountId, moduleKey?.Trim(), moduleTitle?.Trim(), now, cancellationToken);
+            project.UpdatedAt = now;
+            project.Version++;
+            await _db.SaveChangesAsync(cancellationToken);
+            return Accepted(new { project.Id, assetId = asset.Id, status });
+        }
+
+        private async Task<string> AddAssetSourceAsync(AuthoringProject project, Asset asset, Guid accountId,
+            string? moduleKey, string? moduleTitle, DateTime now, CancellationToken cancellationToken)
+        {
+            var derivative = await EnsureExtractionAsync(asset, now, cancellationToken);
+            var status = derivative != null ? "Extracted" : AssetContentExtractor.IsTextDocument(asset.ContentType) ? "Pending" : "ReferenceOnly";
+            var source = new AuthoringSource
             {
                 AuthoringProjectId = project.Id,
                 Kind = AuthoringSourceKind.Asset,
                 AssetId = asset.Id,
                 Locator = $"asset:{asset.Id}",
-                Status = derivative == null ? "Pending" : "Extracted",
+                Status = status,
                 ExtractedTextReference = derivative?.StorageKey,
                 MetadataJson = JsonSerializer.Serialize(new
                 {
@@ -654,22 +854,36 @@ namespace IFA.API.Controllers
                     asset.SizeBytes,
                     moduleKey,
                     moduleTitle
-                }),
+                }, JsonOptions),
                 CreatedAt = now,
                 UpdatedAt = now
-            });
+            };
+            _db.Add(source);
+            AddAssetReference(asset.Id, project.Id, nameof(AuthoringProject), $"Source:{asset.Id}", accountId, now);
+            if (!await _db.AssetReferences.AnyAsync(reference => reference.EntityType == nameof(Course) && reference.EntityId == project.CourseId
+                    && reference.Purpose == $"Material:{asset.Id}", cancellationToken))
+                AddAssetReference(asset.Id, project.CourseId, nameof(Course), $"Material:{asset.Id}", accountId, now);
+            return status;
+        }
+
+        private void AddAssetReference(Guid assetId, Guid entityId, string entityType, string purpose, Guid accountId, DateTime now) =>
             _db.Add(new AssetReference
             {
-                AssetId = asset.Id,
-                EntityType = nameof(AuthoringProject),
-                EntityId = project.Id,
-                Purpose = $"Source:{asset.Id}",
+                AssetId = assetId,
+                EntityType = entityType,
+                EntityId = entityId,
+                Purpose = purpose,
                 CreatedByAccountId = accountId,
                 CreatedAt = now
             });
-            if (derivative == null
+
+        private async Task<AssetDerivative?> EnsureExtractionAsync(Asset asset, DateTime now, CancellationToken cancellationToken)
+        {
+            var derivative = await _db.AssetDerivatives.SingleOrDefaultAsync(candidate => candidate.AssetId == asset.Id && candidate.Kind == "ExtractedText", cancellationToken);
+            if (derivative == null && AssetContentExtractor.IsTextDocument(asset.ContentType)
                 && !await _db.AssetProcessingJobs.AnyAsync(job =>
-                    job.AssetId == asset.Id && job.Kind == "Extract" && (job.State == "Queued" || job.State == "Running"),
+                    job.AssetId == asset.Id && job.Kind == "Extract" && (job.State == "Queued" && job.AttemptCount < job.MaxAttempts
+                        || job.State == "Running" && (job.AttemptCount < job.MaxAttempts || job.LeaseExpiresAt > now)),
                     cancellationToken))
             {
                 _db.Add(new AssetProcessingJob
@@ -683,10 +897,7 @@ namespace IFA.API.Controllers
                     UpdatedAt = now
                 });
             }
-            project.UpdatedAt = now;
-            project.Version++;
-            await _db.SaveChangesAsync(cancellationToken);
-            return Accepted(new { project.Id, assetId = asset.Id, status = derivative == null ? "Extracting" : "Extracted" });
+            return derivative;
         }
 
         private async Task<Guid?> ResolveProjectIdAsync(Guid id, CancellationToken cancellationToken)
@@ -776,16 +987,6 @@ namespace IFA.API.Controllers
             return $"{value}-{id:N}"[..Math.Min(value.Length + 9, 120)];
         }
 
-        private static string InferSourceType(string url)
-        {
-            var path = new Uri(url).AbsolutePath.ToLowerInvariant();
-            if (path.EndsWith(".pdf")) return "Pdf";
-            if (path.EndsWith(".ppt") || path.EndsWith(".pptx")) return "Ppt";
-            if (url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase)
-                || url.Contains("youtu.be", StringComparison.OrdinalIgnoreCase)) return "Video";
-            return "Website";
-        }
-
         private static string LegacyStatus(AuthoringProjectState state) => state switch
         {
             AuthoringProjectState.Analyzing => "Analyzing",
@@ -793,9 +994,55 @@ namespace IFA.API.Controllers
             AuthoringProjectState.AwaitingApproval => "BlueprintReady",
             AuthoringProjectState.Reviewing or AuthoringProjectState.PublishReady => "ReadyForReview",
             AuthoringProjectState.Published => "Published",
+            AuthoringProjectState.Archived => "Archived",
             AuthoringProjectState.Failed => "GenerationFailed",
             _ => "Draft"
         };
+
+        private static bool IsStandardCategory(string value) => new[]
+        {
+            "Business", "Technology", "Design", "Education", "Health", "Science", "Humanities", "Personal Development", "Languages", "General"
+        }.Contains(value, StringComparer.OrdinalIgnoreCase);
+
+        private static string? BuiltInAppearance(string? preset)
+        {
+            if (string.IsNullOrWhiteSpace(preset) || preset == "WitforgeClassic") return null;
+            var layout = preset switch
+            {
+                "EditorialForest" => "Editorial",
+                "SidebarStudio" => "Sidebar",
+                "PresentationBold" => "Presentation",
+                _ => "Classic"
+            };
+            var colors = preset switch
+            {
+                "PresentationBold" => new { primary = "#3D63DD", secondary = "#FF735D", background = "#F4F1E8", surface = "#FFFFFF", text = "#17221C" },
+                "SidebarStudio" => new { primary = "#1D3557", secondary = "#A8DADC", background = "#F1FAEE", surface = "#FFFFFF", text = "#17212B" },
+                _ => new { primary = "#176B4A", secondary = "#C7F464", background = "#F7F5EF", surface = "#FFFFFF", text = "#252525" }
+            };
+            return JsonSerializer.Serialize(new
+            {
+                themeMode = "Auto",
+                canvasLayout = layout,
+                primaryColor = colors.primary,
+                secondaryColor = colors.secondary,
+                backgroundColor = colors.background,
+                surfaceColor = colors.surface,
+                textColor = colors.text,
+                darkPrimaryColor = "#7EE2B8",
+                darkSecondaryColor = "#C7F464",
+                darkBackgroundColor = "#101511",
+                darkSurfaceColor = "#18211B",
+                darkTextColor = "#F3F0E8",
+                headingFont = preset == "EditorialForest" ? "Merriweather" : "Manrope",
+                bodyFont = preset == "EditorialForest" ? "SourceSerif" : "Inter",
+                contentWidth = preset == "PresentationBold" ? "Wide" : preset == "EditorialForest" ? "Narrow" : "Standard",
+                spacing = preset == "SidebarStudio" ? "Compact" : "Comfortable",
+                cardStyle = preset == "PresentationBold" ? "Flat" : "Rounded",
+                buttonStyle = preset == "SidebarStudio" ? "Outline" : "Solid",
+                borderStyle = "Subtle"
+            }, JsonOptions);
+        }
 
         private DateTime UtcNow() => _timeProvider.GetUtcNow().UtcDateTime;
 

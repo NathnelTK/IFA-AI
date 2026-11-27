@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Search, Plus, BookOpen, ArrowRight, RefreshCw } from 'lucide-svelte';
-  import { ApiError, educatorApi, studioCoursesApi } from '$lib/api';
+  import { educatorApi, studioCoursesApi } from '$lib/api';
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   import EmptyState from '$lib/components/ui/EmptyState.svelte';
   import ErrorState from '$lib/components/ui/ErrorState.svelte';
@@ -19,6 +19,7 @@
     updatedAt: string;
     coverImageUrl?: string;
     isPublished?: boolean;
+    isArchived?: boolean;
     legacy?: boolean;
   };
 
@@ -43,10 +44,10 @@
     try {
       const workspaceId = $session.activeWorkspaceId;
       loadedWorkspace = workspaceId ?? '';
-      courses = await studioCoursesApi.list(workspaceId);
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 404) {
-        const legacy = await educatorApi.projects();
+      if ($session.studioFeatures.unifiedAuthoring) {
+        courses = await studioCoursesApi.list(workspaceId);
+      } else {
+        const legacy = (await educatorApi.projects()).filter((project) => !workspaceId || project.workspaceId === workspaceId);
         courses = legacy.map((project) => ({
           id: project.id,
           courseId: project.courseId,
@@ -56,9 +57,9 @@
           updatedAt: project.updatedAt,
           legacy: true
         }));
-      } else {
-        error = cause instanceof Error ? cause.message : 'Studio courses could not be loaded.';
       }
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Studio courses could not be loaded.';
     } finally {
       loading = false;
     }
@@ -70,6 +71,15 @@
     if (state === 'Generating' || state === 'Analyzing' || state === 'Queued' || state === 'Running') return 'info';
     if (state === 'AwaitingApproval' || state === 'BlueprintReady') return 'warning';
     return 'neutral';
+  }
+
+  async function toggleArchive(course: CourseRow) {
+    if (course.isPublished) { error = 'Unpublish this course before archiving it.'; return; }
+    try {
+      if (course.isArchived || course.state === 'Archived') await studioCoursesApi.restore(course.id);
+      else if (confirm(`Archive “${course.title}”? Learners will no longer discover it.`)) await studioCoursesApi.archive(course.id);
+      await load();
+    } catch (cause) { error = cause instanceof Error ? cause.message : 'Course lifecycle could not be updated.'; }
   }
 </script>
 
@@ -107,8 +117,9 @@
     {:else}
       <div class="course-grid">
         {#each filtered as course, index (course.id)}
+          {@const editorUrl = course.legacy || !course.courseId ? `/studio/${course.id}` : `/studio/courses/${course.courseId}/edit`}
           <article class:featured={index === 0} class="course-tile" use:reveal={{ delay: Math.min(index, 5) * .05 }}>
-            <a href={`/studio/courses/${course.id}/edit`} class="course-poster poster-{index % 4}">
+            <a href={editorUrl} aria-label={`Open ${course.title}`} class="course-poster poster-{index % 4}">
               <span>{String(index + 1).padStart(2, '0')} / {course.mode ?? (course.legacy ? 'Legacy' : 'Manual')}</span>
               <strong class="wf-display">{course.title.slice(0, 2).toUpperCase()}</strong>
               <BookOpen />
@@ -117,7 +128,7 @@
               <div><StatusBadge label={course.state} tone={tone(course.state)} /><span>{new Date(course.updatedAt).toLocaleDateString()}</span></div>
               <h2 class="wf-display">{course.title}</h2>
               <p>{course.description || 'A saved course draft ready for curriculum work.'}</p>
-              <a href={`/studio/courses/${course.id}/edit`}>Open workspace <ArrowRight /></a>
+              <a href={editorUrl}>{course.isPublished ? 'Preview & manage' : 'Open draft'} <ArrowRight /></a>{#if !course.legacy}<button type="button" on:click={() => toggleArchive(course)} class="self-end text-[11px] font-bold text-ifa-text-muted underline">{course.isArchived || course.state === 'Archived' ? 'Restore' : 'Archive'}</button>{/if}
             </div>
           </article>
         {/each}

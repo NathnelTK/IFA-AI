@@ -18,7 +18,8 @@ namespace IFA.Domain.Entities
         Reviewing,
         PublishReady,
         Published,
-        Failed
+        Failed,
+        Archived
     }
 
     public class AuthoringProject

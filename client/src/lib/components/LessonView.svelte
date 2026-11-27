@@ -3,6 +3,7 @@
   import { ArrowLeft, ArrowRight, CheckCircle2, Clock, Circle, Loader2 } from 'lucide-svelte';
   import type { Lesson } from '$lib/types';
   import { renderMarkdown } from '$lib/utils/markdown';
+  import AccessibleLessonMedia from '$lib/components/course/AccessibleLessonMedia.svelte';
 
   export let lesson: Lesson;
   export let moduleTitle: string;
@@ -50,20 +51,7 @@
       </div>
     </div>
 
-    <!-- Embedded lesson video (only when the research pipeline supplied one) -->
-    {#if lesson.youTubeVideoId}
-      <div class="aspect-video w-full overflow-hidden rounded-2xl border border-ifa-border bg-black">
-        <iframe
-          class="w-full h-full"
-          src={`https://www.youtube-nocookie.com/embed/${lesson.youTubeVideoId}`}
-          title={lesson.youTubeVideoTitle ?? 'Lesson video'}
-          loading="lazy"
-          referrerpolicy="strict-origin-when-cross-origin"
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-          allowfullscreen
-        ></iframe>
-      </div>
-    {/if}
+    <AccessibleLessonMedia title={lesson.youTubeVideoTitle ?? lesson.title} youTubeVideoId={lesson.youTubeVideoId} videoUrl={lesson.videoUrl} captionUrl={lesson.captionUrl} transcriptText={lesson.transcriptText ?? ''} transcriptLanguage={lesson.transcriptLanguage ?? 'en'} />
 
     <!-- Lesson body -->
     <div class="prose prose-sm md:prose-base max-w-none dark:prose-invert prose-headings:text-ifa-text-primary prose-headings:font-bold prose-a:text-ifa-pine prose-strong:text-ifa-text-primary prose-code:text-ifa-pine prose-img:rounded-xl prose-img:border prose-img:border-ifa-border">

@@ -378,7 +378,7 @@
     {#if courseLoadError}<button type="button" on:click={refreshCourse} class="ml-3 text-sm text-ifa-pine underline">Retry</button>{/if}
   </div>
 {:else}
-  <div class="course-theme p-4 sm:p-6 md:p-8 max-w-[1400px] mx-auto grid grid-cols-1 {canParticipate && course.details?.courseAssistantEnabled !== false ? 'lg:grid-cols-[minmax(0,1fr)_22rem]' : ''} gap-6 items-start" data-custom={customAppearance ? 'true' : 'false'} data-canvas={resolvedAppearance.canvasLayout.toLowerCase()} style={resolvedAppearanceStyle}>
+  <div class="course-theme p-4 sm:p-6 md:p-8 max-w-[1400px] mx-auto grid grid-cols-1 {canParticipate && course.details?.courseAssistantEnabled !== false ? 'lg:grid-cols-[minmax(0,1fr)_22rem]' : ''} gap-6 items-start" data-custom={customAppearance ? 'true' : 'false'} data-canvas={resolvedAppearance.canvasLayout.toLowerCase()} data-theme={resolvedAppearance.themeMode.toLowerCase()} style={resolvedAppearanceStyle}>
     <!-- Main course column -->
     <div class="min-w-0">
 
@@ -400,13 +400,15 @@
 
 <style>
   .course-theme[data-custom='true']{max-width:none!important;padding:var(--course-space);color:var(--course-text);background:var(--course-background);font-family:var(--course-body-font)}
+  :global(.dark) .course-theme[data-custom='true'][data-theme='auto'],.course-theme[data-custom='true'][data-theme='dark']{--course-primary:var(--course-primary-dark)!important;--course-secondary:var(--course-secondary-dark)!important;--course-background:var(--course-background-dark)!important;--course-surface:var(--course-surface-dark)!important;--course-text:var(--course-text-dark)!important}
   .course-theme[data-custom='true'] :global(h1),.course-theme[data-custom='true'] :global(h2),.course-theme[data-custom='true'] :global(h3){font-family:var(--course-heading-font)}
   .course-theme[data-custom='true'] :global(.bg-ifa-card){background:var(--course-surface)}
   .course-theme[data-custom='true'] :global(.rounded-2xl){border-radius:var(--course-radius)}
   .course-theme[data-custom='true'][data-canvas='editorial']>.min-w-0{width:min(100%,var(--course-content-width));margin-inline:auto}
   .course-theme[data-custom='true'][data-canvas='editorial'] :global(.prose){font-size:1.08rem;line-height:1.85}
   .course-theme[data-custom='true'][data-canvas='presentation']{min-height:100vh;align-content:start}.course-theme[data-custom='true'][data-canvas='presentation']>.min-w-0{width:min(100%,1200px);margin-inline:auto}.course-theme[data-custom='true'][data-canvas='presentation'] :global(h1){font-size:clamp(2.8rem,6vw,6rem);line-height:.95}
-  .course-theme[data-custom='true'][data-canvas='sidebar']{grid-template-columns:minmax(0,1fr)}
+  .course-theme[data-custom='true'][data-canvas='sidebar']>.min-w-0{display:grid;grid-template-columns:17rem minmax(0,1fr);align-items:start}.course-theme[data-custom='true'][data-canvas='sidebar']>.min-w-0>.course-outline-tabs{grid-column:1;grid-row:1;position:sticky;top:6rem;display:flex;flex-direction:column;align-items:stretch;margin-right:var(--course-space);border-radius:var(--course-radius)}.course-theme[data-custom='true'][data-canvas='sidebar']>.min-w-0>.course-curriculum{grid-column:2;grid-row:1}.course-theme[data-custom='true'][data-canvas='presentation'] .course-curriculum>div{min-height:18rem;padding:clamp(1rem,3vw,2.5rem)}
+  @media(max-width:900px){.course-theme[data-custom='true'][data-canvas='sidebar']>.min-w-0{display:block}.course-theme[data-custom='true'][data-canvas='sidebar']>.min-w-0>.course-outline-tabs{position:static;flex-direction:row;margin-right:0}}
 </style>
 
     {#if view.kind === 'lesson' && activeLesson && activeModule && hasContentAccess}
@@ -563,7 +565,7 @@
         {/if}
 
         <!-- Section Navigation Tabs -->
-        <div class="flex overflow-x-auto whitespace-nowrap border-b border-ifa-border bg-ifa-card rounded-2xl px-3 border shadow-sm">
+        <div class="course-outline-tabs flex overflow-x-auto whitespace-nowrap border-b border-ifa-border bg-ifa-card rounded-2xl px-3 border shadow-sm">
           <button
             type="button"
             on:click={() => (outlineTab = 'curriculum')}
@@ -602,7 +604,7 @@
 
         <!-- TAB 1: CURRICULUM -->
         {#if outlineTab === 'curriculum'}
-          <div class="space-y-4">
+          <div class="course-curriculum space-y-4">
             {#each course.modules as module, mi}
               <div class="bg-ifa-card rounded-2xl border border-ifa-border shadow-card overflow-hidden">
                 <div class="px-5 py-4 border-b border-ifa-border flex items-center justify-between gap-4">

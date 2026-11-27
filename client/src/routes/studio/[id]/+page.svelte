@@ -30,8 +30,9 @@
   import { apiErrorMessage, educatorApi, type CourseDetailDto, type EducatorProjectDetailDto, type EducatorSourceDto, type EducatorConflictDto, type EducatorGenerationStatusDto, type CourseBlueprint } from '$lib/api';
   import { session } from '$lib/stores/sessionStore';
   import CourseEditor from '$lib/components/studio/CourseEditor.svelte';
+  import StudioDraftEditor from '$lib/components/studio/StudioDraftEditor.svelte';
 
-  $: id = $page.params.id ?? '';
+  $: id = $page.params.id ?? $page.url.searchParams.get('draft') ?? '';
 
   let project: EducatorProjectDetailDto | null = null;
   let loading = true;
@@ -524,9 +525,14 @@
       </div>
     {:else if project}
       {#if courseIdValue}
-        <CourseEditor courseId={courseIdValue} refreshKey={editorRefreshKey} {generationActive} bind:dirty={editorDirty} on:saved={(event) => editorSaved(event.detail)} />
+        {#if $session.studioFeatures.unifiedAuthoring}
+          {#key courseIdValue}<StudioDraftEditor id={courseIdValue} />{/key}
+        {:else}
+          <CourseEditor courseId={courseIdValue} refreshKey={editorRefreshKey} {generationActive} bind:dirty={editorDirty} on:saved={(event) => editorSaved(event.detail)} />
+        {/if}
       {/if}
-      <details open={!courseIdValue || generationActive} class="space-y-4">
+      {#if !courseIdValue}
+      <details open class="space-y-4">
         <summary class="text-sm font-semibold text-ifa-text-secondary cursor-pointer">Source Research & Cover {courseIdValue ? '(Optional)' : ''}</summary>
       <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] gap-6 items-start">
         <!-- ================= LEFT: Sources panel ================= -->
@@ -1027,6 +1033,7 @@
         </div>
       </div>
       </details>
+      {/if}
     {/if}
   {/if}
 </div>

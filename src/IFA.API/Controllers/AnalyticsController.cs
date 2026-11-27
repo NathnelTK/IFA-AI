@@ -33,16 +33,21 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             var accountId = await GetCurrentLearnerIdAsync(_db);
-            if (!await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken)) return Forbid();
+            var managesWorkspace = await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken);
+            var manageableCourseIds = managesWorkspace
+                ? null
+                : await _authorization.GetManageableCourseIdsAsync(accountId, cancellationToken);
             var end = to?.ToUniversalTime() ?? _timeProvider.GetUtcNow().UtcDateTime;
             var start = from?.ToUniversalTime() ?? end.AddDays(-30);
             if (start >= end || end - start > TimeSpan.FromDays(366))
                 return BadRequest(new { message = "Choose an analytics window of up to 366 days." });
 
             var courseIds = await _db.Courses
-                .Where(course => course.WorkspaceId == workspaceId)
+                .Where(course => course.WorkspaceId == workspaceId
+                    && (managesWorkspace || manageableCourseIds!.Contains(course.Id)))
                 .Select(course => course.Id)
                 .ToListAsync(cancellationToken);
+            if (!managesWorkspace && courseIds.Count == 0) return Forbid();
             var enrollments = _db.CourseEnrollments.Where(enrollment =>
                 courseIds.Contains(enrollment.CourseId)
                 && enrollment.EnrolledAt >= start
@@ -76,6 +81,23 @@ namespace IFA.API.Controllers
                 .GroupBy(activity => activity.EventType)
                 .Select(group => new { eventType = group.Key, count = group.Count() })
                 .ToListAsync(cancellationToken);
+            var coursePerformance = await _db.Courses
+                .Where(course => courseIds.Contains(course.Id))
+                .OrderByDescending(course => course.UpdatedAt)
+                .Select(course => new
+                {
+                    course.Id,
+                    course.Title,
+                    course.IsPublished,
+                    course.IsArchived,
+                    enrollments = _db.CourseEnrollments.Count(enrollment => enrollment.CourseId == course.Id),
+                    activeLearners = _db.CourseEnrollments.Count(enrollment => enrollment.CourseId == course.Id && enrollment.Status == "Active"),
+                    completions = _db.CourseEnrollments.Count(enrollment => enrollment.CourseId == course.Id && enrollment.CompletedAt != null),
+                    averageProgress = _db.CourseEnrollments.Where(enrollment => enrollment.CourseId == course.Id).Select(enrollment => (double?)enrollment.ProgressPercentage).Average() ?? 0,
+                    lessonCompletions = _db.LessonProgress.Count(progress => progress.IsCompleted && progress.Lesson!.Module!.CourseId == course.Id),
+                    reviews = _db.CourseReviews.Count(review => review.CourseId == course.Id && review.Status == "Published")
+                })
+                .ToListAsync(cancellationToken);
 
             return Ok(new
             {
@@ -85,7 +107,13 @@ namespace IFA.API.Controllers
                     courseIds.Contains(release.CourseId) && release.PublishedAt >= start && release.PublishedAt < end,
                     cancellationToken),
                 enrollments = enrollmentCount,
+                activeLearners = await enrollments.Where(enrollment => enrollment.Status == "Active").Select(enrollment => enrollment.LearnerId).Distinct().CountAsync(cancellationToken),
                 completions = completionCount,
+                averageProgress = enrollmentCount == 0 ? 0 : Math.Round(await enrollments.AverageAsync(enrollment => (double)enrollment.ProgressPercentage, cancellationToken), 1),
+                lessonCompletions = await _db.LessonProgress.CountAsync(progress => progress.IsCompleted
+                    && progress.CompletedAt >= start
+                    && progress.CompletedAt < end
+                    && courseIds.Contains(progress.Lesson!.Module!.CourseId), cancellationToken),
                 completionRate = enrollmentCount == 0 ? 0 : Math.Round(completionCount * 100d / enrollmentCount, 1),
                 revenue,
                 currency = "ETB",
@@ -94,7 +122,8 @@ namespace IFA.API.Controllers
                 followers = await _db.WorkspaceFollows.CountAsync(follow => follow.WorkspaceId == workspaceId, cancellationToken),
                 enrollmentTrend,
                 revenueTrend,
-                funnel
+                funnel,
+                coursePerformance
             });
         }
 

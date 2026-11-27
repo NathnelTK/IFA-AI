@@ -20,6 +20,7 @@ const config = {
 				'script-src': ['self'],
 				'style-src': ['self', 'unsafe-inline'],
 				'img-src': ['self', 'data:', 'https:'],
+				'media-src': ['self', 'https:'],
 				'font-src': ['self', 'data:'],
 				'connect-src': ['self', 'https://*.r2.cloudflarestorage.com'],
 				'frame-src': ['self', 'https://www.youtube-nocookie.com', 'https://www.youtube.com'],

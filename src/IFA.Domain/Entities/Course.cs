@@ -20,6 +20,8 @@ namespace IFA.Domain.Entities
         public string EstimatedDuration { get; set; } = "6 weeks";
         public bool IsPublic { get; set; } = false;
         public bool IsPublished { get; set; }
+        public bool IsArchived { get; set; }
+        public DateTime? ArchivedAt { get; set; }
         public string Visibility { get; set; } = "Public"; // Public | Unlisted | Private
         public string Level { get; set; } = "Beginner";
         public string Language { get; set; } = "English";

@@ -129,7 +129,7 @@
         <div role="status" class="mb-4 rounded-xl border border-ifa-pine/30 bg-ifa-pine/10 p-3 text-sm text-ifa-text-primary">
           <p>{status}</p>
           {#if verificationPending}
-            <a class="mt-2 inline-flex font-semibold text-ifa-pine" href={accountType === 'Educator' ? '/login?redirect=%2Fapply%2Feducator' : '/login'}>Continue to sign in</a>
+            <a class="mt-2 inline-flex font-semibold text-ifa-pine" href={accountType === 'Educator' ? '/login?redirect=%2Fapply%2Feducator' : safeRedirect(redirectTarget) ? `/login?redirect=${encodeURIComponent(safeRedirect(redirectTarget)!)}` : '/login'}>Continue to sign in</a>
           {/if}
         </div>
       {/if}

@@ -82,6 +82,13 @@ namespace IFA.Infrastructure.Services
             await using var scope = _scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var token = Guid.NewGuid();
+            // An interrupted last attempt otherwise remains Running forever and cannot be retried from Studio.
+            var expiredAt = UtcNow();
+            var exhausted = await db.AuthoringJobs.AsNoTracking().Where(job => job.Kind == "AnalyzeSources" && job.State == AuthoringJobState.Running
+                    && job.LeaseExpiresAt < expiredAt && job.LeaseToken.HasValue && job.AttemptCount >= job.MaxAttempts)
+                .Select(job => new { job.Id, Token = job.LeaseToken!.Value }).Take(_options.Authoring.MaxInFlight).ToListAsync(cancellationToken);
+            foreach (var item in exhausted)
+                await FailAsync(new(item.Id, item.Token), new TimeoutException(), cancellationToken, expiredAt);
             if (db.Database.IsNpgsql())
             {
                 var jobs = await db.AuthoringJobs.FromSqlInterpolated($"""
@@ -141,7 +148,7 @@ namespace IFA.Infrastructure.Services
             return fallback.Select(job => new AuthoringLease(job.Id, token)).ToList();
         }
 
-        private async Task ProcessAsync(AuthoringLease lease, CancellationToken stoppingToken)
+        internal async Task ProcessAsync(AuthoringLease lease, CancellationToken stoppingToken)
         {
             using var execution = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var heartbeat = HeartbeatAsync(lease, execution);
@@ -250,59 +257,163 @@ namespace IFA.Infrastructure.Services
             var legacyProjectId = project.LegacyEducatorProjectId ?? project.Id;
             var legacy = await db.EducatorProjects
                 .Include(candidate => candidate.Sources)
-                .Include(candidate => candidate.Blueprint)
                 .SingleAsync(candidate => candidate.Id == legacyProjectId, cancellationToken);
-            var ingestion = services.GetRequiredService<ISourceIngestionService>();
-            foreach (var source in legacy.Sources.OrderBy(source => source.CreatedAt))
+            var course = await db.Courses
+                .SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
+            if (course.IsPublished || course.IsArchived || project.State != AuthoringProjectState.Analyzing
+                || await db.Modules.AnyAsync(module => module.CourseId == course.Id, cancellationToken))
+                throw new InvalidOperationException("Only an unpublished material draft without an outline can be analyzed.");
+
+            var selected = await db.AuthoringSources.Where(source => source.AuthoringProjectId == project.Id)
+                .OrderBy(source => source.CreatedAt).ThenBy(source => source.Id).ToListAsync(cancellationToken);
+            if (selected.Count is 0 or > 20) throw new InvalidOperationException("Select 1 to 20 material sources before analysis.");
+            var assetIds = selected.Where(source => source.AssetId.HasValue).Select(source => source.AssetId!.Value).ToArray();
+            var assets = await db.Assets.Where(asset => assetIds.Contains(asset.Id) && asset.WorkspaceId == project.WorkspaceId
+                    && asset.Purpose == "CourseMaterial" && asset.Status == AssetStatus.Clean && asset.CleanStorageKey != null && asset.CleanStorageKey != "")
+                .ToDictionaryAsync(asset => asset.Id, cancellationToken);
+            var derivatives = await db.AssetDerivatives.Where(item => assetIds.Contains(item.AssetId) && item.Kind == "ExtractedText")
+                .ToDictionaryAsync(item => item.AssetId, cancellationToken);
+            var now = UtcNow();
+            var extracting = await db.AssetProcessingJobs.Where(item => assetIds.Contains(item.AssetId) && item.Kind == "Extract"
+                    && (item.State == "Queued" && item.AttemptCount < item.MaxAttempts
+                        || item.State == "Running" && (item.AttemptCount < item.MaxAttempts || item.LeaseExpiresAt > now)))
+                .Select(item => item.AssetId).ToListAsync(cancellationToken);
+            var courseAssets = await db.AssetReferences.Where(item => item.EntityType == nameof(Course) && item.EntityId == course.Id)
+                .Select(item => item.AssetId).ToListAsync(cancellationToken);
+            var materials = new List<StudioMaterials.Source>();
+            string? error = null;
+            var waiting = false;
+            foreach (var source in selected)
             {
-                await ingestion.IngestAsync(source, cancellationToken);
+                var material = legacy.Sources.SingleOrDefault(item => item.Id == source.LegacyProjectSourceId);
+                if (material is { Included: false } && material.Status != "ReferenceOnly") continue;
+                if (source.Kind == AuthoringSourceKind.Asset)
+                {
+                    if (!_features.AssetUploads || source.AssetId is not Guid assetId || !assets.TryGetValue(assetId, out var asset))
+                    {
+                        source.Status = "Failed";
+                        source.ErrorCode = "asset_unavailable";
+                        source.UpdatedAt = now;
+                        error ??= "A selected course material is no longer a clean upload in this workspace.";
+                        continue;
+                    }
+                    var derivative = derivatives.GetValueOrDefault(assetId);
+                    var document = AssetContentExtractor.IsTextDocument(asset.ContentType);
+                    if (derivative == null && extracting.Contains(assetId) && (document || asset.ContentType.StartsWith("image/", StringComparison.Ordinal)))
+                    {
+                        waiting = true;
+                        continue;
+                    }
+                    if (material == null)
+                    {
+                        material = new ProjectSource { Id = source.Id, ProjectId = legacy.Id, CreatedAt = source.CreatedAt };
+                        db.ProjectSources.Add(material);
+                        source.LegacyProjectSourceId = material.Id;
+                    }
+                    material.Url = $"/api/assets/{assetId}/download";
+                    material.Type = AssetProcessingBackgroundService.LegacySourceType(asset.ContentType);
+                    material.Title = asset.OriginalFileName;
+                    if (derivative != null && (document || material.Type == "Image"))
+                    {
+                        if (material.Status != "Extracted" || string.IsNullOrWhiteSpace(material.ExtractedContent) || source.ExtractedTextReference != derivative.StorageKey)
+                        {
+                            var storage = services.GetRequiredService<IObjectStorageService>();
+                            await using var stream = await storage.OpenReadAsync(derivative.StorageKey, cancellationToken);
+                            using var reader = new StreamReader(stream);
+                            var buffer = new char[12_000];
+                            var count = await reader.ReadBlockAsync(buffer.AsMemory(), cancellationToken);
+                            material.ExtractedContent = new string(buffer, 0, count).Trim();
+                        }
+                        source.ExtractedTextReference = derivative.StorageKey;
+                        material.Status = string.IsNullOrWhiteSpace(material.ExtractedContent) ? "Failed" : "Extracted";
+                    }
+                    else material.Status = document ? "Failed" : "ReferenceOnly";
+                    material.FailureReason = material.Status == "Failed" ? "No text derivative is available for this document. Check extraction and retry." : null;
+                    // Older Studio attachments only referenced the project; enrolled readers use course references.
+                    if (!courseAssets.Contains(assetId))
+                    {
+                        db.AssetReferences.Add(new AssetReference { EntityId = course.Id, EntityType = nameof(Course), AssetId = assetId,
+                            Purpose = $"Material:{assetId}", CreatedByAccountId = job.ActorAccountId ?? legacy.EducatorLearnerId, CreatedAt = now });
+                        courseAssets.Add(assetId);
+                    }
+                }
+                else if (source.Kind == AuthoringSourceKind.Url && material != null)
+                {
+                    try
+                    {
+                        var uri = SourceIngestionService.ValidateSourceUri(material.Url);
+                        if (material.Status != "ReferenceOnly") material.Type = StudioMaterials.UrlType(uri);
+                        if (StudioMaterials.IsReferenceUrl(uri)) material.Status = "ReferenceOnly";
+                        else if (material.Status != "ReferenceOnly" && (material.Status != "Extracted" || string.IsNullOrWhiteSpace(material.ExtractedContent)))
+                        {
+                            await services.GetRequiredService<ISourceIngestionService>().IngestAsync(material, cancellationToken, allowMediaReference: true);
+                            if (material.Status == "Failed" && SourceIngestionService.ExtractYouTubeId(uri) != null) material.Status = "ReferenceOnly";
+                        }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        material.Status = "Failed";
+                        material.FailureReason = ex.Message;
+                        material.ExtractedContent = null;
+                    }
+                }
+                else throw new InvalidOperationException("A selected source is missing its material record.");
+
+                material.Included = material.Status != "ReferenceOnly";
+                if (!material.Included) { material.ExtractedContent = null; material.FailureReason = null; }
+                source.Status = material.Status;
+                source.ErrorCode = source.Status == "Failed" ? "source_extraction_failed" : null;
+                source.UpdatedAt = now;
+                if (source.Status == "Failed") error ??= $"{material.Title}: {material.FailureReason}";
+                materials.Add(new(source, material));
+            }
+            await db.Entry(job).ReloadAsync(cancellationToken);
+            if (job.LeaseToken != lease.Token || job.State != AuthoringJobState.Running) return;
+            if (waiting && error == null)
+            {
+                job.State = AuthoringJobState.Queued;
+                job.AttemptCount = Math.Max(0, job.AttemptCount - 1);
+                job.AvailableAt = UtcNow().AddSeconds(10);
+                job.UpdatedAt = UtcNow();
+                ClearLease(job);
             }
             await db.SaveChangesAsync(cancellationToken);
-            var analysis = services.GetRequiredService<ISourceAnalysisService>();
-            await analysis.AnalyzeAsync(legacy, cancellationToken);
-            var blueprintService = services.GetRequiredService<IBlueprintService>();
-            var blueprint = await blueprintService.GenerateAsync(legacy, cancellationToken);
-            var document = BlueprintService.Parse(blueprint.Json, legacy.Sources)
-                ?? throw new InvalidOperationException("The generated source blueprint could not be read.");
+            if (error != null) throw new InvalidOperationException(error);
+            if (waiting) return;
+            if (materials.Count == 0) throw new InvalidOperationException("The draft has no included material.");
 
+            CourseBlueprintDocument? blueprint = null;
+            if (materials.Any(item => item.Material.Included))
+            {
+                var evidence = new EducatorProject { Id = legacy.Id, Title = course.Title, Description = course.Description,
+                    Sources = materials.Where(item => item.Material.Included).Select(item => item.Material).ToList() };
+                await services.GetRequiredService<ISourceAnalysisService>().AnalyzeAsync(evidence, cancellationToken);
+                var saved = await services.GetRequiredService<IBlueprintService>().GenerateAsync(evidence, cancellationToken);
+                blueprint = BlueprintService.Parse(saved.Json, evidence.Sources) ?? throw new InvalidOperationException("The source blueprint could not be read.");
+            }
             await db.Entry(job).ReloadAsync(cancellationToken);
-            if (job.LeaseToken != lease.Token || job.State != AuthoringJobState.Running)
-            {
-                throw new InvalidOperationException("The authoring lease expired before the source blueprint could be saved.");
-            }
-            var course = await db.Courses.Include(candidate => candidate.Modules)
-                .SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
-            if (course.Modules.Count > 0)
-            {
+            if (job.LeaseToken != lease.Token || job.State != AuthoringJobState.Running) return;
+            if (await db.Modules.AnyAsync(module => module.CourseId == course.Id, cancellationToken))
                 throw new InvalidOperationException("The course outline changed while source analysis was running.");
+            var constraints = await db.CourseGenerationRequests.Where(request => request.AuthoringProjectId == project.Id)
+                .Select(request => request.ConstraintsJson).SingleOrDefaultAsync(cancellationToken) ?? "{}";
+            var plans = new List<StudioMaterials.ModulePlan>();
+            foreach (var outline in StudioMaterials.BuildOutline(constraints, materials, blueprint))
+            {
+                var referenceOnly = outline.Sources.All(item => !item.Material.Included);
+                var module = new Module { CourseId = course.Id, ModuleNumber = plans.Count + 1, Title = outline.Title, Summary = outline.Summary,
+                    EstimatedHours = outline.Hours, GenerationStatus = referenceOnly ? ModuleGenerationStatus.Ready : ModuleGenerationStatus.Blueprint,
+                    GeneratedAt = referenceOnly ? UtcNow() : null };
+                if (referenceOnly)
+                    foreach (var item in outline.Sources) module.Lessons.Add(StudioMaterials.ResourceLesson(item.Material, module.Id, module.Lessons.Count + 1, UtcNow()));
+                db.Modules.Add(module);
+                plans.Add(new(module.Id, outline.Sources.Select(item => item.Material.Id).ToArray(), outline.Topics));
             }
-            course.Title = document.Title;
-            course.Description = document.Description;
-            course.Category = document.Category;
+            if (string.IsNullOrWhiteSpace(course.Title) && blueprint != null) course.Title = blueprint.Title;
+            if (string.IsNullOrWhiteSpace(course.Description) && blueprint != null) course.Description = blueprint.Description;
             course.UpdatedAt = UtcNow();
-            foreach (var (moduleDocument, index) in document.Modules.Select((value, index) => (value, index)))
-            {
-                course.Modules.Add(new Module
-                {
-                    CourseId = course.Id,
-                    ModuleNumber = index + 1,
-                    Title = moduleDocument.Title,
-                    Summary = moduleDocument.Description,
-                    EstimatedHours = moduleDocument.EstimatedHours,
-                    GenerationStatus = ModuleGenerationStatus.Blueprint
-                });
-            }
-            var authoringSources = await db.AuthoringSources
-                .Where(source => source.AuthoringProjectId == project.Id)
-                .ToListAsync(cancellationToken);
-            foreach (var source in authoringSources)
-            {
-                var legacySource = legacy.Sources.Single(candidate => candidate.Id == source.LegacyProjectSourceId);
-                source.Status = legacySource.Status;
-                source.ErrorCode = legacySource.FailureReason == null ? null : "source_extraction_failed";
-                source.UpdatedAt = UtcNow();
-            }
-            await MarkSucceededAsync(db, project, job, AuthoringProjectState.AwaitingApproval, cancellationToken);
+            job.ResultJson = JsonSerializer.Serialize(new StudioMaterials.AnalysisResult(project.Id, course.Id, plans), JsonOptions);
+            await MarkSucceededAsync(db, project, job, blueprint == null ? AuthoringProjectState.Reviewing : AuthoringProjectState.AwaitingApproval, cancellationToken);
         }
 
         private async Task MarkSucceededAsync(
@@ -315,7 +426,7 @@ namespace IFA.Infrastructure.Services
             var now = UtcNow();
             job.State = AuthoringJobState.Succeeded;
             job.ProgressPercent = 100;
-            job.ResultJson = JsonSerializer.Serialize(new { projectId = project.Id, courseId = project.CourseId }, JsonOptions);
+            if (job.Kind != "AnalyzeSources") job.ResultJson = JsonSerializer.Serialize(new { projectId = project.Id, courseId = project.CourseId }, JsonOptions);
             job.CompletedAt = now;
             job.UpdatedAt = now;
             ClearLease(job);
@@ -366,14 +477,14 @@ namespace IFA.Infrastructure.Services
             }
         }
 
-        private async Task FailAsync(AuthoringLease lease, Exception exception, CancellationToken cancellationToken)
+        private async Task FailAsync(AuthoringLease lease, Exception exception, CancellationToken cancellationToken, DateTime? expiredAt = null)
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var job = await db.AuthoringJobs.SingleOrDefaultAsync(candidate =>
                 candidate.Id == lease.JobId
                 && candidate.State == AuthoringJobState.Running
-                && candidate.LeaseToken == lease.Token,
+                && candidate.LeaseToken == lease.Token && (!expiredAt.HasValue || candidate.LeaseExpiresAt < expiredAt),
                 cancellationToken);
             if (job == null) return;
             var permanent = exception is InvalidOperationException && exception is not AiUnavailableException;
@@ -387,13 +498,18 @@ namespace IFA.Infrastructure.Services
             job.UpdatedAt = now;
             ClearLease(job);
             var project = await db.AuthoringProjects.SingleAsync(candidate => candidate.Id == job.AuthoringProjectId, cancellationToken);
-            if (terminal)
+            if (terminal && (job.Kind != "AnalyzeSources" || project.State == AuthoringProjectState.Analyzing))
             {
                 project.State = AuthoringProjectState.Failed;
                 project.FailureCode = job.ErrorCode;
                 project.FailureDetail = job.ErrorDetail;
                 project.UpdatedAt = now;
                 project.Version++;
+                if (job.Kind == "AnalyzeSources" && project.LegacyEducatorProjectId is Guid legacyId)
+                {
+                    var legacy = await db.EducatorProjects.SingleOrDefaultAsync(item => item.Id == legacyId, cancellationToken);
+                    if (legacy != null) { legacy.Status = "GenerationFailed"; legacy.UpdatedAt = now; }
+                }
             }
             await db.SaveChangesAsync(cancellationToken);
         }

@@ -113,7 +113,7 @@ namespace IFA.Infrastructure.Services
             return jobs.Select(job => new AssetLease(job.Id, token)).ToList();
         }
 
-        private async Task ProcessAsync(AssetLease lease, CancellationToken stoppingToken)
+        internal async Task ProcessAsync(AssetLease lease, CancellationToken stoppingToken)
         {
             using var execution = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var heartbeat = HeartbeatAsync(lease, execution);
@@ -174,7 +174,9 @@ namespace IFA.Infrastructure.Services
                     await _storage.PromoteAsync(asset.QuarantineStorageKey, asset.CleanStorageKey, execution.Token);
                     asset.Status = AssetStatus.Clean;
                     asset.RejectionCode = null;
-                    if (asset.Purpose == "CourseMaterial" && SupportsExtraction(asset.ContentType, asset.OriginalFileName))
+                    if (asset.Purpose == "CourseMaterial" && (AssetContentExtractor.IsTextDocument(asset.ContentType)
+                        || (asset.ContentType.StartsWith("image/", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(
+                            scope.ServiceProvider.GetRequiredService<IOptions<OcrOptions>>().Value.Endpoint))))
                     {
                         db.AssetProcessingJobs.Add(new AssetProcessingJob
                         {
@@ -270,34 +272,6 @@ namespace IFA.Infrastructure.Services
                 authoringSource.Status = "Extracted";
                 authoringSource.ErrorCode = null;
                 authoringSource.UpdatedAt = UtcNow();
-                var project = await db.AuthoringProjects.SingleAsync(
-                    candidate => candidate.Id == authoringSource.AuthoringProjectId,
-                    cancellationToken);
-                var legacyProjectId = project.LegacyEducatorProjectId ?? project.Id;
-                var legacySource = authoringSource.LegacyProjectSourceId.HasValue
-                    ? await db.ProjectSources.SingleOrDefaultAsync(
-                        candidate => candidate.Id == authoringSource.LegacyProjectSourceId.Value,
-                        cancellationToken)
-                    : null;
-                if (legacySource == null)
-                {
-                    legacySource = new ProjectSource
-                    {
-                        Id = authoringSource.Id,
-                        ProjectId = legacyProjectId,
-                        Url = $"asset:{asset.Id}",
-                        Type = LegacySourceType(asset.ContentType),
-                        Title = asset.OriginalFileName,
-                        AddedBy = "User",
-                        Included = true,
-                        CreatedAt = authoringSource.CreatedAt
-                    };
-                    db.ProjectSources.Add(legacySource);
-                    authoringSource.LegacyProjectSourceId = legacySource.Id;
-                }
-                legacySource.ExtractedContent = text[..Math.Min(text.Length, 12_000)];
-                legacySource.Status = "Extracted";
-                legacySource.FailureReason = null;
             }
             job.State = "Succeeded";
             job.CompletedAt = UtcNow();
@@ -354,14 +328,14 @@ namespace IFA.Infrastructure.Services
             var asset = await db.Assets.SingleAsync(candidate => candidate.Id == job.AssetId, cancellationToken);
             if (job.Kind == "Extract")
             {
-                asset.Status = AssetStatus.Clean;
-                asset.RejectionCode = null;
+                // Extraction never promotes a quarantined, revoked or deleted asset back to Clean.
                 if (terminal)
                 {
                     var sources = await db.AuthoringSources.Where(source => source.AssetId == asset.Id).ToListAsync(cancellationToken);
                     foreach (var source in sources)
                     {
-                        source.Status = "Failed";
+                        source.Status = asset.Status == AssetStatus.Clean && !AssetContentExtractor.IsTextDocument(asset.ContentType)
+                            ? "ReferenceOnly" : "Failed";
                         source.ErrorCode = job.ErrorCode;
                         source.UpdatedAt = now;
                     }
@@ -401,22 +375,15 @@ namespace IFA.Infrastructure.Services
 
         private DateTime UtcNow() => _timeProvider.GetUtcNow().UtcDateTime;
 
-        private static bool SupportsExtraction(string contentType, string fileName) =>
-            contentType is "application/pdf"
-                or "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                or "text/plain"
-                or "text/markdown"
-            || contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-            || fileName.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase);
-
-        private static string LegacySourceType(string contentType) => contentType switch
+        internal static string LegacySourceType(string contentType) => contentType switch
         {
             "application/pdf" => "Pdf",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "Ppt",
             _ when contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) => "Image",
+            _ when contentType.StartsWith("video/", StringComparison.OrdinalIgnoreCase) => "Video",
             _ => "Other"
         };
 
-        private sealed record AssetLease(Guid JobId, Guid Token);
+        internal sealed record AssetLease(Guid JobId, Guid Token);
     }
 }

@@ -61,6 +61,10 @@ export interface Lesson {
   /** Optional embedded YouTube video surfaced from the research pipeline. */
   youTubeVideoId?: string | null;
   youTubeVideoTitle?: string | null;
+  videoUrl?: string | null;
+  captionUrl?: string | null;
+  transcriptText?: string;
+  transcriptLanguage?: string;
   duration: string;
   completed: boolean;
 }

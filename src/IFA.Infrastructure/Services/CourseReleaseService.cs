@@ -29,6 +29,14 @@ namespace IFA.Infrastructure.Services
             await using var transaction = await _db.Database.BeginTransactionAsync(
                 System.Data.IsolationLevel.Serializable,
                 cancellationToken);
+            var release = await PublishInTransactionAsync(courseId, actorAccountId, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return release;
+        }
+
+        internal async Task<CourseRelease> PublishInTransactionAsync(
+            Guid courseId, Guid actorAccountId, CancellationToken cancellationToken = default)
+        {
             var course = await _db.Courses
                 .Include(candidate => candidate.Modules.OrderBy(module => module.ModuleNumber))
                 .ThenInclude(module => module.Lessons.OrderBy(lesson => lesson.LessonNumber))
@@ -94,7 +102,11 @@ namespace IFA.Infrastructure.Services
                         lesson.Summary,
                         lesson.ContentMarkdown,
                         lesson.ReadingTimeMinutes,
-                        lesson.YouTubeVideoId
+                        lesson.YouTubeVideoId,
+                        lesson.VideoUrl,
+                        lesson.CaptionUrl,
+                        lesson.TranscriptText,
+                        lesson.TranscriptLanguage
                     }),
                     quizzes = module.Quizzes.OrderBy(quiz => quiz.OrderIndex).Select(quiz => new
                     {
@@ -177,6 +189,10 @@ namespace IFA.Infrastructure.Services
                         ContentMarkdown = lesson.ContentMarkdown,
                         ReadingTimeMinutes = lesson.ReadingTimeMinutes,
                         YouTubeVideoId = lesson.YouTubeVideoId,
+                        VideoUrl = lesson.VideoUrl,
+                        CaptionUrl = lesson.CaptionUrl,
+                        TranscriptText = lesson.TranscriptText,
+                        TranscriptLanguage = lesson.TranscriptLanguage,
                         AssetReferencesJson = JsonSerializer.Serialize(assetIds, JsonOptions)
                     });
                 }
@@ -277,7 +293,6 @@ namespace IFA.Infrastructure.Services
             });
 
             await _db.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
             return release;
         }
     }

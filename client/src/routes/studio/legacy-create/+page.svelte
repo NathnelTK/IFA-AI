@@ -97,7 +97,8 @@
   onMount(async () => {
     await initSession().catch(() => {});
     sessionReady = true;
-    const mode = $page.url.searchParams.get('mode');
+    const pathMode = $page.url.pathname.startsWith('/studio/create/') ? $page.url.pathname.split('/').pop() : null;
+    const mode = pathMode === 'ai' ? 'ai_prompt' : pathMode ?? $page.url.searchParams.get('mode');
     if (mode === 'ai_prompt' || mode === 'templates' || mode === 'materials' || mode === 'conversation') {
       currentMode = mode;
       if (mode === 'conversation') startConversation();
@@ -140,12 +141,22 @@
   }
 
   // Handle Manual Course Creation (Directly or from Template)
+  async function openSavedProject(projectId: string) {
+    leavingAfterSave = true;
+    const url = new URL($page.url);
+    if (url.pathname.startsWith('/studio/create/')) {
+      url.searchParams.set('draft', projectId);
+      await goto(url, { replaceState: true });
+    } else await goto(`/studio/${projectId}`);
+  }
+
   async function handleCreateManual() {
     if (!manualTitle.trim() || creatingManual) return;
     creatingManual = true;
     error = '';
     try {
       const res = await educatorApi.createManualCourse({
+        workspaceId: $session.activeWorkspaceId ?? undefined,
         title: manualTitle.trim(),
         description: manualDescription.trim(),
         category: manualCategory,
@@ -161,8 +172,7 @@
         visibility: manualVisibility,
         requirePassingQuizzes: true
       });
-      leavingAfterSave = true;
-      await goto(`/studio/${res.projectId}`);
+      await openSavedProject(res.projectId);
     } catch (cause) {
       error = apiErrorMessage(cause, 'Could not create course.');
     } finally {
@@ -217,6 +227,7 @@
     error = '';
     try {
       const saved = await educatorApi.createManualCourse({
+        workspaceId: $session.activeWorkspaceId ?? undefined,
         title: aiProposalTitle.trim(),
         description: aiProposalDescription.trim(),
         targetAudience: aiAudience,
@@ -233,8 +244,7 @@
           }))
         }))
       });
-      leavingAfterSave = true;
-      await goto(`/studio/${saved.projectId}`);
+      await openSavedProject(saved.projectId);
     } catch (cause) {
       error = apiErrorMessage(cause, 'Could not save the reviewed draft.');
     } finally {
@@ -252,7 +262,7 @@
       if (links.length === 0) throw new Error('Add at least one source URL. This entry point accepts links, not file uploads.');
       if (links.some((link) => { try { return !['http:', 'https:'].includes(new URL(link).protocol); } catch { return true; } })) throw new Error('Each source must be a valid HTTP or HTTPS URL, one per line.');
       if (!materialsProjectId) {
-        const project = await educatorApi.createProject({ title: materialsGoal.trim(), description: 'Course built from referenced link materials.' });
+        const project = await educatorApi.createProject({ title: materialsGoal.trim(), description: 'Course built from referenced link materials.', workspaceId: $session.activeWorkspaceId ?? undefined });
         materialsProjectId = project.id;
       }
       const failures: string[] = [];
@@ -264,8 +274,7 @@
         } catch (cause) { failures.push(`${link}: ${apiErrorMessage(cause)}`); }
       }
       if (failures.length) throw new Error(`The project was saved, but ${failures.length} link(s) could not be added. Retry these links or open the saved project.\n${failures.join('\n')}`);
-      leavingAfterSave = true;
-      await goto(`/studio/${materialsProjectId}`);
+      await openSavedProject(materialsProjectId);
     } catch (cause) {
       error = apiErrorMessage(cause, 'Could not process link materials.');
     } finally {
@@ -800,7 +809,7 @@
               <span>Create from Link Materials</span>
             </h2>
             <p class="text-xs text-ifa-text-secondary mt-1">
-              Link public documentation, articles, or supported documents. This is a links-only workflow, not a binary file uploader. Review extraction results in Studio before generating a course.
+              Add public documentation, articles, or supported document links. This installation uses legacy authoring. File-based module creation requires unified authoring and secure uploads to be enabled.
             </p>
           </div>
 

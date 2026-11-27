@@ -21,20 +21,23 @@ namespace IFA.Infrastructure.Data
         {
             await RecoverStaleGenerationAsync(db, logger);
             await SeedLearnersAsync(db, logger);
+            await WetforgeDemoSeeder.SeedAsync(db, logger);
             await SeedCoursesAsync(db, logger);
             await SeedEnrollmentsAsync(db, logger);
             await SeedSocialAsync(db, logger);
         }
 
         /// <summary>
-        /// A generation that crashed mid-flight leaves a module stuck in the
-        /// Generating state, which would block every future attempt. Any such
-        /// module with no generated lessons is safe to reset to Blueprint.
+        /// Recover abandoned generation only in the unowned demo catalog. An
+        /// empty module in an educator's workspace may still be in progress.
         /// </summary>
         private static async Task RecoverStaleGenerationAsync(ApplicationDbContext db, ILogger logger)
         {
+            var catalogCodes = Catalog.Select(course => course.ShareCode).ToArray();
             var stuck = await db.Modules
-                .Where(m => m.GenerationStatus == ModuleGenerationStatus.Generating && !m.Lessons.Any())
+                .Where(m => m.GenerationStatus == ModuleGenerationStatus.Generating && !m.Lessons.Any()
+                    && m.Course != null && m.Course.CreatorLearnerId == null && m.Course.WorkspaceId == null
+                    && catalogCodes.Contains(m.Course.ShareCode))
                 .ToListAsync();
 
             if (stuck.Count == 0) return;

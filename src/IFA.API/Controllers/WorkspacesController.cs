@@ -61,6 +61,10 @@ namespace IFA.API.Controllers
             public string Email { get; set; } = string.Empty;
             [Required, RegularExpression("^(Admin|Instructor)$")]
             public string Role { get; set; } = "Instructor";
+            [StringLength(1000)]
+            public string CustomMessage { get; set; } = string.Empty;
+            [MaxLength(100)]
+            public List<Guid> CourseIds { get; set; } = [];
         }
 
         public sealed class AcceptInvitationRequest
@@ -84,12 +88,12 @@ namespace IFA.API.Controllers
                         workspace.Id,
                         workspace.Name,
                         workspace.Slug,
-                        workspace.Type,
-                        workspace.Status,
+                        Type = workspace.Type.ToString(),
+                        Status = workspace.Status.ToString(),
                         workspace.AuthorizationVersion,
                         membershipId = membership.Id,
-                        membership.Role,
-                        membership.State
+                        Role = membership.Role.ToString(),
+                        State = membership.State.ToString()
                     })
                 .OrderBy(item => item.Name)
                 .ToListAsync(cancellationToken);
@@ -437,8 +441,22 @@ namespace IFA.API.Controllers
             {
                 return Conflict(new { message = "Individual workspaces cannot add team members." });
             }
+            if (workspace.Status != EducatorWorkspaceStatus.Verified) return Forbid();
 
             var email = request.Email.Trim().ToLowerInvariant();
+            var courseIds = request.Role == "Instructor" ? request.CourseIds.Distinct().ToArray() : [];
+            if (request.Role == "Instructor" && courseIds.Length == 0)
+                return BadRequest(new { message = "Assign at least one course to an instructor invitation." });
+            if (courseIds.Length > 0)
+            {
+                var validCourseCount = await _db.Courses.CountAsync(course =>
+                    course.WorkspaceId == workspaceId && courseIds.Contains(course.Id),
+                    cancellationToken);
+                if (validCourseCount != courseIds.Length)
+                {
+                    return BadRequest(new { message = "Every instructor assignment must belong to this organization workspace." });
+                }
+            }
             var existingAccountId = await _db.Learners
                 .Where(account => account.Email == email)
                 .Select(account => (Guid?)account.Id)
@@ -460,6 +478,8 @@ namespace IFA.API.Controllers
                 WorkspaceId = workspaceId,
                 Email = email,
                 Role = Enum.Parse<WorkspaceMembershipRole>(request.Role),
+                CustomMessage = request.CustomMessage.Trim(),
+                CourseIdsJson = JsonSerializer.Serialize(courseIds),
                 TokenHash = SHA256.HashData(rawToken),
                 InvitedByAccountId = accountId,
                 CreatedAt = now,
@@ -479,6 +499,8 @@ namespace IFA.API.Controllers
                     email,
                     workspaceName = workspace.Name,
                     protectedToken = _protector.Protect(token),
+                    invitation.CustomMessage,
+                    courseIds,
                     invitation.ExpiresAt
                 }),
                 OccurredAt = now,
@@ -487,14 +509,23 @@ namespace IFA.API.Controllers
                 CorrelationId = HttpContext.TraceIdentifier
             });
             await _db.SaveChangesAsync(cancellationToken);
-            return Accepted(new { invitation.Id, invitation.Email, invitation.Role, invitation.ExpiresAt });
+            return Accepted(new
+            {
+                invitation.Id,
+                invitation.Email,
+                invitation.Role,
+                invitation.CustomMessage,
+                courseIds,
+                invitation.ExpiresAt,
+                inviteUrl = $"/workspace-invitations/accept?token={Uri.EscapeDataString(token)}"
+            });
         }
 
         [HttpGet("{workspaceId:guid}/members")]
         public async Task<IActionResult> Members(Guid workspaceId, CancellationToken cancellationToken)
         {
             var accountId = await GetCurrentLearnerIdAsync(_db);
-            if (!await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken)) return Forbid();
+            if (!await CanManageTeamAsync(accountId, workspaceId, cancellationToken)) return Forbid();
             var members = await _db.WorkspaceMemberships
                 .Where(membership => membership.WorkspaceId == workspaceId
                     && membership.State != WorkspaceMembershipState.Revoked)
@@ -505,8 +536,8 @@ namespace IFA.API.Controllers
                     {
                         membership.Id,
                         membership.AccountId,
-                        membership.Role,
-                        membership.State,
+                        Role = membership.Role.ToString(),
+                        State = membership.State.ToString(),
                         membership.AcceptedAt,
                         account.Name,
                         account.Email,
@@ -524,12 +555,40 @@ namespace IFA.API.Controllers
                 {
                     invitation.Id,
                     invitation.Email,
-                    invitation.Role,
+                    Role = invitation.Role.ToString(),
+                    invitation.CustomMessage,
+                    courseIds = invitation.CourseIdsJson,
                     invitation.CreatedAt,
                     invitation.ExpiresAt
                 })
                 .ToListAsync(cancellationToken);
             return Ok(new { members, pendingInvitations });
+        }
+
+        [HttpGet("invitations/preview")]
+        [AllowAnonymous]
+        public async Task<IActionResult> PreviewInvitation([FromQuery, StringLength(500)] string token, CancellationToken cancellationToken)
+        {
+            if (!TryHashToken(token, out var tokenHash)) return NotFound();
+            var now = UtcNow();
+            var invitation = await _db.WorkspaceInvitations
+                .Where(candidate => candidate.TokenHash == tokenHash
+                    && candidate.AcceptedAt == null
+                    && candidate.RevokedAt == null
+                    && candidate.ExpiresAt > now)
+                .Join(_db.EducatorWorkspaces,
+                    candidate => candidate.WorkspaceId,
+                    workspace => workspace.Id,
+                    (candidate, workspace) => new
+                    {
+                        candidate.Email,
+                        Role = candidate.Role.ToString(),
+                        candidate.CustomMessage,
+                        candidate.ExpiresAt,
+                        WorkspaceName = workspace.Name
+                    })
+                .SingleOrDefaultAsync(cancellationToken);
+            return invitation == null ? NotFound() : Ok(invitation);
         }
 
         [HttpPost("invitations/accept")]
@@ -556,6 +615,9 @@ namespace IFA.API.Controllers
             {
                 return BadRequest(new { message = "The invitation is invalid, expired, or addressed to another account." });
             }
+            var workspace = await _db.EducatorWorkspaces.SingleOrDefaultAsync(candidate => candidate.Id == invitation.WorkspaceId
+                && candidate.Type == EducatorWorkspaceType.Organization && candidate.Status == EducatorWorkspaceStatus.Verified, cancellationToken);
+            if (workspace == null) return Conflict(new { message = "This organization is no longer available for invitations." });
 
             var membership = await _db.WorkspaceMemberships.SingleOrDefaultAsync(candidate =>
                 candidate.WorkspaceId == invitation.WorkspaceId && candidate.AccountId == accountId,
@@ -589,6 +651,27 @@ namespace IFA.API.Controllers
             }
             invitation.AcceptedAt = now;
             invitation.AcceptedByAccountId = accountId;
+            if (invitation.Role == WorkspaceMembershipRole.Instructor)
+            {
+                var assignedCourseIds = JsonSerializer.Deserialize<Guid[]>(invitation.CourseIdsJson) ?? [];
+                foreach (var courseId in assignedCourseIds)
+                {
+                    if (!await _db.CourseInstructorAssignments.AnyAsync(assignment =>
+                        assignment.CourseId == courseId && assignment.MembershipId == membership.Id,
+                        cancellationToken))
+                    {
+                        _db.Add(new CourseInstructorAssignment
+                        {
+                            CourseId = courseId,
+                            MembershipId = membership.Id,
+                            AssignmentRole = "Instructor",
+                            IsActive = true,
+                            AssignedAt = now,
+                            AssignedByAccountId = invitation.InvitedByAccountId
+                        });
+                    }
+                }
+            }
             var educatorGrant = await _db.AccountRoleGrants.SingleOrDefaultAsync(candidate =>
                 candidate.AccountId == accountId && candidate.Role == AccountRoleKind.Educator,
                 cancellationToken);
@@ -615,7 +698,6 @@ namespace IFA.API.Controllers
             account.Role = "Educator";
             account.RegistrationIntent = "Educator";
             account.AuthorizationVersion++;
-            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == invitation.WorkspaceId, cancellationToken);
             workspace.AuthorizationVersion++;
             await _db.SaveChangesAsync(cancellationToken);
             if (transaction != null)
@@ -632,7 +714,7 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             var actorId = await GetCurrentLearnerIdAsync(_db);
-            if (!await _authorization.CanManageWorkspaceAsync(actorId, workspaceId, cancellationToken))
+            if (!await CanManageTeamAsync(actorId, workspaceId, cancellationToken))
             {
                 return Forbid();
             }
@@ -674,7 +756,7 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             var actorId = await GetCurrentLearnerIdAsync(_db);
-            if (!await _authorization.CanManageWorkspaceAsync(actorId, workspaceId, cancellationToken))
+            if (!await CanManageTeamAsync(actorId, workspaceId, cancellationToken))
             {
                 return Forbid();
             }
@@ -709,6 +791,11 @@ namespace IFA.API.Controllers
             await _db.SaveChangesAsync(cancellationToken);
             return Ok(assignment);
         }
+
+        private async Task<bool> CanManageTeamAsync(Guid accountId, Guid workspaceId, CancellationToken cancellationToken) =>
+            await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken)
+            && await _db.EducatorWorkspaces.AnyAsync(workspace => workspace.Id == workspaceId
+                && workspace.Type == EducatorWorkspaceType.Organization && workspace.Status == EducatorWorkspaceStatus.Verified, cancellationToken);
 
         private async Task<bool> CanReviewAsync(Guid accountId, CancellationToken cancellationToken) =>
             await _authorization.HasAccountRoleAsync(accountId, AccountRoleKind.PlatformReviewer, cancellationToken)

@@ -1,15 +1,17 @@
 <script lang="ts">
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onDestroy } from 'svelte';
   import { UploadCloud, Loader2, CheckCircle2, AlertTriangle } from 'lucide-svelte';
   import { assetsApi } from '$lib/api';
 
   export let purpose: 'CourseCover' | 'CourseMaterial' | 'AssignmentSubmission';
   export let workspaceId: string | undefined = undefined;
   export let courseId: string | undefined = undefined;
-  export let accept = '';
+  export let accept = purpose === 'CourseMaterial' ? '.pdf,.docx,.pptx,.txt,.md,.vtt,.mp4,.webm,.jpg,.jpeg,.png,.webp' : '';
   export let label = 'Upload file';
 
-  const dispatch = createEventDispatcher<{ complete: { assetId: string; fileName: string } }>();
+  const dispatch = createEventDispatcher<{ complete: { assetId: string; fileName: string }; busy: boolean }>();
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   let progress = 0;
   let status: 'idle' | 'hashing' | 'uploading' | 'scanning' | 'complete' | 'error' = 'idle';
   let message = '';
@@ -18,14 +20,16 @@
     const input = event.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     if (files.length === 0) return;
+    dispatch('busy', true);
     try {
-      for (const file of files) await uploadFile(file);
+      for (const file of files) { if (disposed) break; await uploadFile(file); }
       message = files.length === 1 ? `${files[0].name} is clean and ready.` : `${files.length} files are clean and ready.`;
     } catch (cause) {
       status = 'error';
       message = cause instanceof Error ? cause.message : 'The upload could not be completed.';
     } finally {
       input.value = '';
+      if (!disposed) dispatch('busy', false);
     }
   }
 
@@ -39,7 +43,7 @@
       courseId,
       purpose,
       fileName: file.name,
-      contentType: file.type || 'application/octet-stream',
+      contentType: file.type || ({ md: 'text/markdown', vtt: 'text/vtt', webm: 'video/webm' } as Record<string, string>)[file.name.split('.').pop()?.toLowerCase() ?? ''] || 'application/octet-stream',
       sizeBytes: file.size,
       sha256
     });
@@ -61,7 +65,7 @@
     status = 'scanning';
     await waitForScan(queued.id);
     status = 'complete';
-    dispatch('complete', { assetId: queued.id, fileName: file.name });
+    if (!disposed) dispatch('complete', { assetId: queued.id, fileName: file.name });
   }
 
   async function digest(file: File): Promise<string> {
@@ -129,10 +133,10 @@
 </script>
 
 <div class="rounded-xl border border-dashed border-ifa-border bg-ifa-card-muted/40 p-4">
-  <label class="flex cursor-pointer items-center gap-3 text-sm font-semibold text-ifa-text-primary">
+  <label class="flex cursor-pointer items-center gap-3 text-sm font-semibold text-ifa-text-primary focus-within:ring-2 focus-within:ring-ifa-pine">
     <span class="grid h-10 w-10 place-items-center rounded-lg bg-ifa-card text-ifa-pine"><UploadCloud class="h-5 w-5" /></span>
     <span>{label}</span>
-    <input type="file" {accept} multiple on:change={selectFile} disabled={status !== 'idle' && status !== 'complete' && status !== 'error'} class="sr-only" />
+    <input type="file" {accept} multiple={purpose !== 'CourseCover'} on:change={selectFile} disabled={status !== 'idle' && status !== 'complete' && status !== 'error'} class="sr-only" />
   </label>
   {#if status !== 'idle'}
     <div class="mt-3" aria-live="polite">

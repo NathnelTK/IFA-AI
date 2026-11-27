@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test';
 
-const baseURL = 'http://127.0.0.1:4173';
+const baseURL = `http://127.0.0.1:${process.env.E2E_PORT || '4173'}`;
 
 export default defineConfig({
 	testDir: './tests',

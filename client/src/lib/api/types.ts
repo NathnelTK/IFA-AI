@@ -82,7 +82,9 @@ export interface LearnerMeDto {
 		slug: string;
 		type: string;
 		role: string;
+		status: string;
 	}>;
+	studioFeatures: { unifiedAuthoring: boolean; assetUploads: boolean; publicPresence: boolean };
 	emailVerifiedAt?: string | null;
 	avatarUrl: string;
 	overallProgress: number;
@@ -176,6 +178,10 @@ export interface BackendLessonDto {
 	readingTimeMinutes: number;
 	youTubeVideoId: string | null;
 	youTubeVideoTitle: string | null;
+	videoUrl?: string | null;
+	captionUrl?: string | null;
+	transcriptText?: string;
+	transcriptLanguage?: string;
 	isCompleted?: boolean;
 }
 
@@ -217,12 +223,18 @@ export interface BackendModuleDto {
 }
 
 export interface CourseAppearanceDto {
+	themeMode: 'Auto' | 'Light' | 'Dark';
 	canvasLayout: 'Classic' | 'Sidebar' | 'Editorial' | 'Presentation';
 	primaryColor: string;
 	secondaryColor: string;
 	backgroundColor: string;
 	surfaceColor: string;
 	textColor: string;
+	darkPrimaryColor: string;
+	darkSecondaryColor: string;
+	darkBackgroundColor: string;
+	darkSurfaceColor: string;
+	darkTextColor: string;
 	headingFont: 'Manrope' | 'Inter' | 'SourceSerif' | 'Merriweather' | 'IbmPlexSans';
 	bodyFont: 'Manrope' | 'Inter' | 'SourceSerif' | 'Merriweather' | 'IbmPlexSans';
 	contentWidth: 'Narrow' | 'Standard' | 'Wide';
@@ -235,6 +247,7 @@ export interface CourseAppearanceDto {
 /** GET /api/courses/{id} — full course with modules, lessons, and quizzes. */
 export interface CourseDetailDto {
 	id: string;
+	workspaceId?: string | null;
 	title: string;
 	description: string;
 	overview?: string;
@@ -515,6 +528,7 @@ export interface CoursePipelineProposalDto {
 /** GET /api/educator/projects (list item) and POST response. */
 export interface EducatorProjectDto {
 	id: string;
+	workspaceId?: string | null;
 	title: string;
 	description: string;
 	status: string;

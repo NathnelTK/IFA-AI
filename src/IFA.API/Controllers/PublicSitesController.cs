@@ -52,19 +52,24 @@ namespace IFA.API.Controllers
         {
             if (!_features.PublicPresence) return NotFound();
             var normalized = slug.Trim().ToLowerInvariant();
-            var profile = await _db.EducatorPublicProfiles.SingleOrDefaultAsync(candidate =>
-                candidate.Slug == normalized && candidate.IsPublished,
-                cancellationToken);
+            var published = _db.EducatorPublicProfiles.Where(candidate => candidate.IsPublished
+                && _db.EducatorWorkspaces.Any(workspace => workspace.Id == candidate.WorkspaceId
+                    && workspace.Type == EducatorWorkspaceType.Individual && workspace.Status == EducatorWorkspaceStatus.Verified));
+            var profile = await published.SingleOrDefaultAsync(candidate => candidate.Slug == normalized, cancellationToken);
             if (profile == null)
             {
                 var alias = await _db.PublicSlugAliases.SingleOrDefaultAsync(candidate =>
                     candidate.TargetType == "Educator" && candidate.Slug == normalized && candidate.RetiredAt == null,
                     cancellationToken);
                 if (alias == null) return NotFound();
-                var current = await _db.EducatorPublicProfiles.SingleOrDefaultAsync(candidate => candidate.Id == alias.TargetId && candidate.IsPublished, cancellationToken);
+                var current = await published.SingleOrDefaultAsync(candidate => candidate.Id == alias.TargetId, cancellationToken);
                 return current == null ? NotFound() : RedirectPermanent($"/e/{current.Slug}");
             }
-            var courses = await PublicCoursesAsync(profile.WorkspaceId, cancellationToken);
+            var theme = Json(profile.ThemeJson);
+            var courses = theme.TryGetProperty("showCourses", out var showCourses) && showCourses.ValueKind == JsonValueKind.False
+                ? [] : await PublicCoursesAsync(profile.WorkspaceId, cancellationToken);
+            var expertise = theme.TryGetProperty("showExpertise", out var showExpertise) && showExpertise.ValueKind == JsonValueKind.False
+                ? Json("[]") : Json(profile.ExpertiseJson);
             return Ok(new
             {
                 kind = "Educator",
@@ -74,9 +79,9 @@ namespace IFA.API.Controllers
                 profile.Headline,
                 profile.Bio,
                 profile.PhotoAssetId,
-                expertise = Json(profile.ExpertiseJson),
+                expertise,
                 links = Json(profile.LinksJson),
-                theme = Json(profile.ThemeJson),
+                theme,
                 courses
             });
         }
@@ -158,7 +163,7 @@ namespace IFA.API.Controllers
             var navigation = await _db.OrganizationSitePages
                 .Where(candidate => candidate.OrganizationSiteId == site.Id && candidate.IsVisible)
                 .OrderBy(candidate => candidate.NavigationOrder)
-                .Select(candidate => new { candidate.PageType, candidate.Title })
+                .Select(candidate => new { pageType = candidate.PageType.ToString(), candidate.Title })
                 .ToListAsync(cancellationToken);
             var courses = pageType is OrganizationPageType.Home or OrganizationPageType.Courses
                 ? await PublicCoursesAsync(site.WorkspaceId, cancellationToken)
@@ -175,7 +180,7 @@ namespace IFA.API.Controllers
                 navigation,
                 page = new
                 {
-                    page.PageType,
+                    pageType = page.PageType.ToString(),
                     page.Title,
                     schema = Json(page.SchemaJson)
                 },
@@ -187,6 +192,7 @@ namespace IFA.API.Controllers
             await _db.Courses
                 .Where(course => course.WorkspaceId == workspaceId
                     && course.IsPublished
+                    && !course.IsArchived
                     && course.IsPublic
                     && course.Visibility == "Public"
                     && course.ActiveReleaseId != null)
@@ -213,6 +219,9 @@ namespace IFA.API.Controllers
             "testimonials" => OrganizationPageType.Testimonials,
             "faq" => OrganizationPageType.Faq,
             "contact" => OrganizationPageType.Contact,
+            "events" => OrganizationPageType.Events,
+            "privacy" => OrganizationPageType.Privacy,
+            "terms" => OrganizationPageType.Terms,
             _ => null
         };
 

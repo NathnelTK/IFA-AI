@@ -686,9 +686,11 @@ namespace IFA.API.Controllers
                             workspace.Id,
                             workspace.Name,
                             workspace.Slug,
-                            workspace.Type,
-                            membership.Role
-                        })
+                             Type = workspace.Type.ToString(),
+                             Status = workspace.Status.ToString(),
+                             Role = membership.Role.ToString()
+                         })
+                    .OrderBy(workspace => workspace.Name)
                     .ToListAsync(cancellationToken)
                 : [];
 
@@ -705,6 +707,7 @@ namespace IFA.API.Controllers
                 role = roles.Contains(AccountRoleKind.Educator.ToString()) ? "Educator" : "Learner",
                 roles,
                 workspaces,
+                studioFeatures = new { _features.UnifiedAuthoring, _features.AssetUploads, _features.PublicPresence },
                 account.EmailVerifiedAt,
                 account.AvatarUrl,
                 account.OverallProgress,

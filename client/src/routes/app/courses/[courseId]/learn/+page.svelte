@@ -7,10 +7,11 @@
   import { courseAppearanceStyle, normalizeCourseAppearance } from '$lib/courseAppearance';
   import { renderMarkdown } from '$lib/utils/markdown';
   import CourseChatbot from '$lib/components/CourseChatbot.svelte';
+  import AccessibleLessonMedia from '$lib/components/course/AccessibleLessonMedia.svelte';
   import ErrorState from '$lib/components/ui/ErrorState.svelte';
   import LoadingSkeleton from '$lib/components/ui/LoadingSkeleton.svelte';
 
-  type Lesson = { id: string; sourceLessonId: string; lessonNumber: number; title: string; summary: string; contentMarkdown: string; readingTimeMinutes: number };
+  type Lesson = { id: string; sourceLessonId: string; lessonNumber: number; title: string; summary: string; contentMarkdown: string; readingTimeMinutes: number; youTubeVideoId?: string | null; videoUrl?: string | null; captionUrl?: string | null; transcriptText?: string; transcriptLanguage?: string };
   type Question = { id: string; prompt: string; options: string[] };
   type Quiz = { id: string; title: string; questions: Question[]; passingScorePercentage: number };
   type Module = { id: string; sourceModuleId: string; moduleNumber: number; title: string; summary: string; lessons: Lesson[]; quizzes: Quiz[] };
@@ -120,7 +121,7 @@
 {:else if error || !release}
   <div class="mx-auto max-w-4xl p-6"><ErrorState message={error || 'Course release not found.'} /></div>
 {:else}
-  <div class="release-grid min-h-[calc(100vh-5rem)]" class:with-assistant={release.courseAssistantEnabled} data-custom={customAppearance ? 'true' : 'false'} data-canvas={resolvedAppearance.canvasLayout.toLowerCase()} style={resolvedAppearanceStyle}>
+  <div class="release-grid min-h-[calc(100vh-5rem)]" class:with-assistant={release.courseAssistantEnabled} data-custom={customAppearance ? 'true' : 'false'} data-canvas={resolvedAppearance.canvasLayout.toLowerCase()} data-theme={resolvedAppearance.themeMode.toLowerCase()} style={resolvedAppearanceStyle}>
     <aside class="border-b border-ifa-border bg-ifa-card p-4 lg:border-b-0 lg:border-r">
       <p class="text-xs font-bold uppercase tracking-wide text-ifa-pine">Release {release.version}</p>
       <h1 class="mt-2 text-lg font-bold text-ifa-text-primary">{release.title}</h1>
@@ -148,6 +149,7 @@
         <p class="text-xs font-bold uppercase tracking-wide text-ifa-pine">{selectedModule?.title}</p>
         <h2 class="mt-2 text-3xl font-bold text-ifa-text-primary">{selectedLesson.title}</h2>
         <p class="mt-2 text-sm text-ifa-text-muted">{selectedLesson.readingTimeMinutes} min read</p>
+        <AccessibleLessonMedia title={selectedLesson.title} youTubeVideoId={selectedLesson.youTubeVideoId} videoUrl={selectedLesson.videoUrl} captionUrl={selectedLesson.captionUrl} transcriptText={selectedLesson.transcriptText ?? ''} transcriptLanguage={selectedLesson.transcriptLanguage ?? 'en'} />
         <article class="prose mt-8 max-w-none dark:prose-invert">{@html renderMarkdown(selectedLesson.contentMarkdown)}</article>
         <button on:click={completeLesson} disabled={completing || completed(selectedLesson.id)} class="mt-8 inline-flex items-center gap-2 rounded-xl bg-ifa-pine px-5 py-3 text-sm font-bold text-white disabled:opacity-60">
           {#if completing}<Loader2 class="h-4 w-4 animate-spin" />{:else}<CheckCircle2 class="h-4 w-4" />{/if}
@@ -197,5 +199,7 @@
 
 <style>
   .release-grid{display:grid}.release-grid[data-custom='true']{color:var(--course-text);background:var(--course-background);font-family:var(--course-body-font)}.release-grid[data-custom='true'] :global(h1),.release-grid[data-custom='true'] :global(h2),.release-grid[data-custom='true'] :global(h3){font-family:var(--course-heading-font)}.release-grid[data-custom='true'] :global(article),.release-grid[data-custom='true'] :global(aside){border-radius:var(--course-radius)}.release-grid[data-custom='true'][data-canvas='editorial']>main{max-width:var(--course-content-width);margin-inline:auto;font-size:1.05rem;line-height:1.85}.release-grid[data-custom='true'][data-canvas='presentation']>main{max-width:1200px;margin-inline:auto}.release-grid[data-custom='true'][data-canvas='presentation']>main :global(h1){font-size:clamp(2.5rem,6vw,5.5rem)}
+  :global(.dark) .release-grid[data-custom='true'][data-theme='auto'],.release-grid[data-custom='true'][data-theme='dark']{--course-primary:var(--course-primary-dark)!important;--course-secondary:var(--course-secondary-dark)!important;--course-background:var(--course-background-dark)!important;--course-surface:var(--course-surface-dark)!important;--course-text:var(--course-text-dark)!important}
   @media(min-width:1024px){.release-grid{grid-template-columns:19rem minmax(0,1fr)}.release-grid.with-assistant{grid-template-columns:19rem minmax(0,1fr) 22rem}.release-grid[data-canvas='classic']{grid-template-columns:16rem minmax(0,1fr)}.release-grid[data-canvas='classic'].with-assistant{grid-template-columns:16rem minmax(0,1fr) 22rem}.release-grid[data-canvas='editorial']{grid-template-columns:14rem minmax(0,1fr)}.release-grid[data-canvas='editorial'].with-assistant{grid-template-columns:14rem minmax(0,1fr) 20rem}.release-grid[data-canvas='presentation']{grid-template-columns:11rem minmax(0,1fr)}.release-grid[data-canvas='presentation'].with-assistant{grid-template-columns:11rem minmax(0,1fr) 19rem}}
+  @media(min-width:1024px){.release-grid[data-canvas='editorial']>aside:first-child,.release-grid[data-canvas='presentation']>aside:first-child{grid-column:1/-1;display:flex;max-width:none;overflow-x:auto}.release-grid[data-canvas='editorial']{grid-template-columns:minmax(0,1fr)}.release-grid[data-canvas='editorial'].with-assistant{grid-template-columns:minmax(0,1fr) 20rem}.release-grid[data-canvas='editorial']>main{grid-column:1}.release-grid[data-canvas='presentation']{grid-template-columns:minmax(0,1fr)}.release-grid[data-canvas='presentation'].with-assistant{grid-template-columns:minmax(0,1fr) 19rem}.release-grid[data-canvas='presentation']>main{grid-column:1}.release-grid[data-canvas='sidebar']>aside:first-child{position:sticky;top:5rem;max-height:calc(100vh - 5rem);overflow:auto}}
 </style>

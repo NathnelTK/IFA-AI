@@ -187,6 +187,7 @@ namespace IFA.API.Controllers
             return Ok(new
             {
                 course.Id,
+                course.WorkspaceId,
                 course.Title,
                 course.Description,
                 course.Overview,
@@ -415,7 +416,7 @@ namespace IFA.API.Controllers
                 : Array.Empty<Guid>();
             var query = _context.Courses
                 .Include(c => c.Modules)
-                .Where(c => c.IsPublished && c.Visibility == "Public");
+                .Where(c => c.IsPublished && !c.IsArchived && c.Visibility == "Public");
 
             if (!string.IsNullOrWhiteSpace(category) && category != "all")
             {

@@ -30,6 +30,7 @@ namespace IFA.Infrastructure.Data.Configurations
             builder.Property(c => c.ShareCode).HasMaxLength(64);
             builder.Property(c => c.ExternalMaterials).HasMaxLength(4000);
             builder.Property(c => c.Visibility).HasMaxLength(16).HasDefaultValue("Public");
+            builder.Property(c => c.IsArchived).HasDefaultValue(false);
             builder.Property(c => c.Level).HasMaxLength(64).HasDefaultValue("Beginner");
             builder.Property(c => c.Language).HasMaxLength(64).HasDefaultValue("English");
             builder.Property(c => c.LearningObjectives).HasColumnType("text[]");

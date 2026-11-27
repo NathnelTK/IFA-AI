@@ -19,6 +19,7 @@ export const notificationsOpen = writable(false);
 export const profileMenuOpen = writable(false);
 /** Mobile navigation drawer (sidebar) open state. Ignored on md+ screens. */
 export const sidebarOpen = writable(false);
+export const desktopSidebarCollapsed = writable(browser && localStorage.getItem('witforge.sidebarCollapsed') === 'true');
 
 export function openCommandPalette() {
   commandPaletteOpen.set(true);
@@ -34,6 +35,10 @@ export function toggleSidebar() {
 }
 export function closeSidebar() {
   sidebarOpen.set(false);
+}
+export function setDesktopSidebarCollapsed(collapsed: boolean) {
+  desktopSidebarCollapsed.set(collapsed);
+  if (browser) localStorage.setItem('witforge.sidebarCollapsed', String(collapsed));
 }
 
 export type Theme = 'light' | 'dark';

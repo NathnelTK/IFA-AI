@@ -247,6 +247,10 @@ function mapLesson(dto: BackendLessonDto): Lesson {
       .filter(Boolean),
     youTubeVideoId: dto.youTubeVideoId ?? undefined,
     youTubeVideoTitle: dto.youTubeVideoTitle ?? undefined,
+    videoUrl: dto.videoUrl ?? undefined,
+    captionUrl: dto.captionUrl ?? undefined,
+    transcriptText: dto.transcriptText ?? '',
+    transcriptLanguage: dto.transcriptLanguage ?? 'en',
     duration: `${dto.readingTimeMinutes ?? 10} min`,
     completed: dto.isCompleted === true
   };

@@ -237,6 +237,8 @@ namespace IFA.Infrastructure.Data.Configurations
             builder.HasKey(invitation => invitation.Id);
             builder.Property(invitation => invitation.Email).IsRequired().HasMaxLength(254);
             builder.Property(invitation => invitation.Role).HasConversion<string>().HasMaxLength(16);
+            builder.Property(invitation => invitation.CustomMessage).HasMaxLength(1000);
+            builder.Property(invitation => invitation.CourseIdsJson).HasColumnType("jsonb").HasDefaultValue("[]");
             builder.Property(invitation => invitation.TokenHash).IsRequired().HasMaxLength(32);
             builder.HasIndex(invitation => invitation.TokenHash).IsUnique();
             builder.HasIndex(invitation => new { invitation.WorkspaceId, invitation.Email, invitation.AcceptedAt, invitation.RevokedAt });

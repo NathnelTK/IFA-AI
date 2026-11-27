@@ -14,6 +14,10 @@ namespace IFA.Domain.Entities
 
         public string? YouTubeVideoId { get; set; }
         public string? YouTubeVideoTitle { get; set; }
+        public string? VideoUrl { get; set; }
+        public string? CaptionUrl { get; set; }
+        public string TranscriptText { get; set; } = string.Empty;
+        public string TranscriptLanguage { get; set; } = "en";
         public string? ScholarxivCitationDoi { get; set; }
         public string? ScholarxivPaperTitle { get; set; }
 

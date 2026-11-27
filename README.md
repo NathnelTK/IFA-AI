@@ -168,6 +168,14 @@ theme-aware (light/dark) and reduced-motion aware.
    docker-compose up
    ```
 
+### Local Wetforge Workshop
+
+Wetforge is a demo organization on Witforge, not a separate deployment. Use a **dedicated local PostgreSQL database** for both the API and migration connection. With `DOTNET_ENVIRONMENT=Development`, run `dotnet run --project src/IFA.Worker -- migrate` once. The same command can be run again without duplicating the organization, restoring removed content, or publishing over edits. If `wetforge` is already reserved by another organization, the seed skips it rather than taking ownership.
+
+For the local API, enable `Features__OpaqueSessions`, `Features__Workspaces`, `Features__UnifiedAuthoring`, `Features__PublicPresence` and `Features__ImmutableReleases` by setting each to `true`. Configure the local auth secrets from `.env.example`, use the same `BFF_INTERNAL_SECRET` in `client/.env`, and use development email delivery (`Email__DeliveryMode=Development`). Start the API and frontend as above. The workshop does not need an AI provider, uploads, payments, a custom domain, or a running background worker. Leave production settings unchanged.
+
+Visit [Wetforge](http://localhost:5173/org/wetforge) and choose **Courses** for [Getting Started with Wetforge](http://localhost:5173/courses/36d4e171-a085-4607-9a3d-c07f41eeb06c). At [Sign in](http://localhost:5173/login), use `ermiyas@ifa.local` / `ifa12345` and select **Wetforge** in the Studio workspace switcher to manage the course or open [Site](http://localhost:5173/studio/site). The educator's individual workspace remains separate. To enroll and save lesson progress instead of previewing as owner, sign in as `nathnel@ifa.local` / `ifa12345`.
+
 ## Environment Variables
 
 ### Backend (root `.env`)

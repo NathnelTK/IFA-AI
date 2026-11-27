@@ -146,6 +146,9 @@ namespace IFA.API.Controllers
 
         private static bool IsWebUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
             (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) && string.IsNullOrEmpty(uri.UserInfo);
+        private static bool IsSafeMediaUrl(string? value) => string.IsNullOrWhiteSpace(value)
+            || IsWebUrl(value)
+            || Regex.IsMatch(value, "^/api/assets/[0-9a-fA-F-]{36}/download$");
 
         private static double ContrastRatio(string first, string second)
         {
@@ -1001,6 +1004,10 @@ namespace IFA.API.Controllers
             public int? ReadingTimeMinutes { get; set; }
             [StringLength(32)]
             public string? YouTubeVideoId { get; set; }
+            [StringLength(2000)] public string? VideoUrl { get; set; }
+            [StringLength(2000)] public string? CaptionUrl { get; set; }
+            [StringLength(100000)] public string? TranscriptText { get; set; }
+            [StringLength(16)] public string? TranscriptLanguage { get; set; }
         }
 
         public class UpdateModuleRequest
@@ -1032,8 +1039,10 @@ namespace IFA.API.Controllers
                 if (ids.Distinct().Count() != ids.Count || ids.Any(id => !module.Lessons.Any(l => l.Id == id)) ||
                     request.Lessons.Select(l => l.Order).Distinct().Count() != request.Lessons.Count ||
                     request.Lessons.Any(l => string.IsNullOrWhiteSpace(l.Title) ||
-                        (!string.IsNullOrWhiteSpace(l.YouTubeVideoId) && !Regex.IsMatch(l.YouTubeVideoId, "^[A-Za-z0-9_-]{11}$"))))
-                    return BadRequest(new { message = "Lessons must have unique ordering, valid titles/video IDs, and IDs belonging to this module." });
+                        (!string.IsNullOrWhiteSpace(l.YouTubeVideoId) && !Regex.IsMatch(l.YouTubeVideoId, "^[A-Za-z0-9_-]{11}$"))
+                        || !IsSafeMediaUrl(l.VideoUrl)
+                        || !IsSafeMediaUrl(l.CaptionUrl)))
+                    return BadRequest(new { message = "Lessons must have unique ordering, valid media URLs/video IDs, and IDs belonging to this module." });
             }
 
             if (request.Title != null)
@@ -1065,6 +1074,10 @@ namespace IFA.API.Controllers
                         lesson.ContentMarkdown = dto.Content ?? string.Empty;
                         if (dto.ReadingTimeMinutes.HasValue) lesson.ReadingTimeMinutes = dto.ReadingTimeMinutes.Value;
                         if (dto.YouTubeVideoId != null) lesson.YouTubeVideoId = string.IsNullOrWhiteSpace(dto.YouTubeVideoId) ? null : dto.YouTubeVideoId;
+                        if (dto.VideoUrl != null) lesson.VideoUrl = string.IsNullOrWhiteSpace(dto.VideoUrl) ? null : dto.VideoUrl.Trim();
+                        if (dto.CaptionUrl != null) lesson.CaptionUrl = string.IsNullOrWhiteSpace(dto.CaptionUrl) ? null : dto.CaptionUrl.Trim();
+                        if (dto.TranscriptText != null) lesson.TranscriptText = dto.TranscriptText.Trim();
+                        if (dto.TranscriptLanguage != null) lesson.TranscriptLanguage = string.IsNullOrWhiteSpace(dto.TranscriptLanguage) ? "en" : dto.TranscriptLanguage.Trim().ToLowerInvariant();
                         ordered.Add(lesson);
                     }
                     ordered.AddRange(existing.Where(l => !ordered.Contains(l)));
@@ -1087,7 +1100,11 @@ namespace IFA.API.Controllers
                     content = l.ContentMarkdown,
                     order = l.LessonNumber,
                     readingTimeMinutes = l.ReadingTimeMinutes,
-                    youTubeVideoId = l.YouTubeVideoId
+                    youTubeVideoId = l.YouTubeVideoId,
+                    videoUrl = l.VideoUrl,
+                    captionUrl = l.CaptionUrl,
+                    transcriptText = l.TranscriptText,
+                    transcriptLanguage = l.TranscriptLanguage
                 }).ToList()
             });
         }
@@ -2024,12 +2041,18 @@ namespace IFA.API.Controllers
 
         public sealed class UpdateAppearanceDto
         {
+            [Required, StringLength(16)] public string ThemeMode { get; set; } = "Auto";
             [Required, StringLength(24)] public string CanvasLayout { get; set; } = "Classic";
             [Required, StringLength(32)] public string PrimaryColor { get; set; } = "#176B4A";
             [Required, StringLength(32)] public string SecondaryColor { get; set; } = "#C7F464";
             [Required, StringLength(32)] public string BackgroundColor { get; set; } = "#F7F5EF";
             [Required, StringLength(32)] public string SurfaceColor { get; set; } = "#FFFFFF";
             [Required, StringLength(32)] public string TextColor { get; set; } = "#252525";
+            [Required, StringLength(32)] public string DarkPrimaryColor { get; set; } = "#7EE2B8";
+            [Required, StringLength(32)] public string DarkSecondaryColor { get; set; } = "#C7F464";
+            [Required, StringLength(32)] public string DarkBackgroundColor { get; set; } = "#101511";
+            [Required, StringLength(32)] public string DarkSurfaceColor { get; set; } = "#18211B";
+            [Required, StringLength(32)] public string DarkTextColor { get; set; } = "#F3F0E8";
             [Required, StringLength(32)] public string HeadingFont { get; set; } = "Manrope";
             [Required, StringLength(32)] public string BodyFont { get; set; } = "Inter";
             [Required, StringLength(24)] public string ContentWidth { get; set; } = "Standard";
@@ -2048,10 +2071,12 @@ namespace IFA.API.Controllers
             if (error != null) return error;
 
             string? validationError = null;
-            if (!new[] { "Classic", "Sidebar", "Editorial", "Presentation" }.Contains(dto.CanvasLayout)) validationError = "Choose a supported canvas layout.";
-            else if (new[] { dto.PrimaryColor, dto.SecondaryColor, dto.BackgroundColor, dto.SurfaceColor, dto.TextColor }.Any(color => !Regex.IsMatch(color, "^#[0-9A-Fa-f]{6}$"))) validationError = "Colors must use six-digit hex values.";
+            if (!new[] { "Auto", "Light", "Dark" }.Contains(dto.ThemeMode)) validationError = "Choose Auto, Light, or Dark course theming.";
+            else if (!new[] { "Classic", "Sidebar", "Editorial", "Presentation" }.Contains(dto.CanvasLayout)) validationError = "Choose a supported canvas layout.";
+            else if (new[] { dto.PrimaryColor, dto.SecondaryColor, dto.BackgroundColor, dto.SurfaceColor, dto.TextColor, dto.DarkPrimaryColor, dto.DarkSecondaryColor, dto.DarkBackgroundColor, dto.DarkSurfaceColor, dto.DarkTextColor }.Any(color => !Regex.IsMatch(color, "^#[0-9A-Fa-f]{6}$"))) validationError = "Colors must use six-digit hex values.";
             else if (ContrastRatio(dto.TextColor, dto.BackgroundColor) < 4.5 || ContrastRatio(dto.TextColor, dto.SurfaceColor) < 4.5) validationError = "Text must meet accessible contrast against the background and surface colors.";
             else if (ContrastRatio(dto.PrimaryColor, "#FFFFFF") < 3) validationError = "The primary color must remain readable with light button text.";
+            else if (ContrastRatio(dto.DarkTextColor, dto.DarkBackgroundColor) < 4.5 || ContrastRatio(dto.DarkTextColor, dto.DarkSurfaceColor) < 4.5) validationError = "Dark theme text must meet accessible contrast against its background and surface.";
             else if (!new[] { "Manrope", "Inter", "SourceSerif", "Merriweather", "IbmPlexSans" }.Contains(dto.HeadingFont)
                 || !new[] { "Manrope", "Inter", "SourceSerif", "Merriweather", "IbmPlexSans" }.Contains(dto.BodyFont)) validationError = "Choose a built-in font.";
             else if (!new[] { "Narrow", "Standard", "Wide" }.Contains(dto.ContentWidth)) validationError = "Choose a supported content width.";

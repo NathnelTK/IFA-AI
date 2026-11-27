@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createEventDispatcher } from 'svelte';
   import {
     Award,
     BarChart3,
@@ -19,9 +20,11 @@
   import { tick } from 'svelte';
   import { sidebarOpen, closeSidebar } from '$lib/stores/uiStore';
   import { session, setActiveWorkspace } from '$lib/stores/sessionStore';
+  import { managedPresenceKind } from '$lib/publicPresence';
 
   export let activeTab = 'home';
   export let mode: 'learner' | 'studio' = 'learner';
+  const dispatch = createEventDispatcher<{ close: void }>();
 
   let closeButton: HTMLButtonElement;
   let wasOpen = false;
@@ -43,13 +46,17 @@
     { id: 'app/certificates', label: 'Certificates', icon: Award, href: '/app/certificates' }
   ];
 
-  const studioNav = [
+  $: activeWorkspace = $session.workspaces?.find((workspace) => workspace.id === $session.activeWorkspaceId);
+  $: isOrganization = activeWorkspace?.type === 'Organization';
+  $: management = managedPresenceKind(activeWorkspace);
+  $: studioNav = [
     { id: 'studio', label: 'Courses', icon: BookOpen, href: '/studio/courses' },
     { id: 'studio-create', label: 'Create course', icon: Plus, href: '/studio/create' },
-    { id: 'studio-team', label: 'Team', icon: Users, href: '/studio/team' },
-    { id: 'studio-site', label: 'Public site', icon: Globe2, href: '/studio/site' },
     { id: 'studio-analytics', label: 'Analytics', icon: BarChart3, href: '/studio/analytics' },
-    { id: 'research', label: 'Research', icon: Search, href: '/research' }
+    ...(management === 'Organization' ? [{ id: 'studio-team', label: 'Team & roles', icon: Users, href: '/studio/team' }] : []),
+    ...(management && $session.studioFeatures.publicPresence ? [{ id: 'studio-site', label: isOrganization ? 'Organization site' : 'Public profile', icon: Globe2, href: '/studio/site' }] : []),
+    { id: 'research', label: 'Research', icon: Search, href: '/research' },
+    { id: 'studio-settings', label: 'Studio settings', icon: Settings, href: '/studio/settings' }
   ];
 
   $: navItems = isStudio ? studioNav : learnerNav;
@@ -63,11 +70,17 @@
         : activeTab === 'studio/team' ? 'studio-team'
           : activeTab === 'studio/site' ? 'studio-site'
             : activeTab === 'studio/analytics' ? 'studio-analytics'
-              : activeTab.startsWith('studio/') ? 'studio' : activeTab;
+              : activeTab === 'studio/settings' ? 'studio-settings'
+                : activeTab.startsWith('studio/') ? 'studio' : activeTab;
 
   function dismiss(restoreFocus = false) {
     closeSidebar();
     if (restoreFocus) document.getElementById('mobile-menu-trigger')?.focus();
+  }
+
+  function collapse() {
+    dismiss(true);
+    dispatch('close');
   }
 
   function changeWorkspace(event: Event) {
@@ -94,9 +107,9 @@
     <div class="sidebar-brand">
       <a href={isStudio ? '/studio/courses' : '/app'} class="brand-lockup">
         <span class="brand-mark"><i></i><i></i><i></i></span>
-        <span><strong>Witforge</strong><small>{isStudio ? 'Educator Studio' : 'Learning space'}</small></span>
+        <span><strong>Witforge</strong><small>{isStudio ? (isOrganization ? 'Organization Studio' : 'Educator Studio') : 'Learning space'}</small></span>
       </a>
-      <button bind:this={closeButton} type="button" aria-label="Close navigation" on:click={() => dismiss(true)} class="close-button md:hidden"><X /></button>
+      <button bind:this={closeButton} type="button" aria-label="Close navigation" on:click={collapse} class="close-button"><X /></button>
     </div>
 
     {#if isStudio && $session.workspaces?.length}
@@ -125,7 +138,7 @@
     {#if !isStudio && $session.roles.includes('Educator')}
       <a href="/studio/courses"><Sparkles /><span><strong>Open Studio</strong><small>Manage courses and teams</small></span></a>
     {/if}
-    <a href="/settings" class="settings-link"><Settings /><span>Settings</span></a>
+    {#if !isStudio}<a href="/settings" class="settings-link"><Settings /><span>Settings</span></a>{/if}
     <p>Build carefully. Learn deeply.</p>
   </div>
 </aside>

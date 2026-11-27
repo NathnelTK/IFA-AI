@@ -71,7 +71,7 @@
   $: if (browser && $session.ready && $session.authenticated && educatorVerificationRequired && !currentPath.startsWith('/apply/educator')) {
     void goto('/apply/educator', { replaceState: true });
   }
-  $: if (browser && $session.ready && $session.authenticated && hasEducatorCapability && currentPath.startsWith('/apply/educator')) {
+  $: if (browser && $session.ready && $session.authenticated && hasEducatorCapability && (!$session.studioFeatures.unifiedAuthoring || $session.workspaces?.some((workspace) => workspace.status === 'Verified')) && currentPath.startsWith('/apply/educator')) {
     void goto('/studio/courses', { replaceState: true });
   }
   $: if (browser && $session.ready && $session.authenticated && hasEducatorCapability && learnerOnlyRoute) {

@@ -38,7 +38,7 @@ namespace IFA.Infrastructure.Services
             _logger = logger;
         }
 
-        public async Task IngestAsync(ProjectSource source, CancellationToken ct = default)
+        public async Task IngestAsync(ProjectSource source, CancellationToken ct = default, bool allowMediaReference = false)
         {
             ct.ThrowIfCancellationRequested();
             source.ExtractedContent = null;
@@ -63,7 +63,14 @@ namespace IFA.Infrastructure.Services
                     case "website":
                     case "article":
                     case "other":
-                        var fetched = await FetchAsync(uri, timeout.Token);
+                        var fetched = await FetchAsync(uri, timeout.Token, allowMediaReference: allowMediaReference);
+                        if (allowMediaReference && (fetched.MediaType.StartsWith("image/", StringComparison.Ordinal)
+                            || fetched.MediaType.StartsWith("video/", StringComparison.Ordinal)))
+                        {
+                            source.Type = fetched.MediaType.StartsWith("image/", StringComparison.Ordinal) ? "Image" : "Video";
+                            source.Status = "ReferenceOnly";
+                            return;
+                        }
                         if (source.Type.Equals("Pdf", StringComparison.OrdinalIgnoreCase) && fetched.MediaType != "application/pdf")
                             throw new NotSupportedException("The PDF link did not return a PDF document.");
 
@@ -113,9 +120,9 @@ namespace IFA.Infrastructure.Services
             }
         }
 
-        private static Uri ValidateSourceUri(string url)
+        public static Uri ValidateSourceUri(string url)
         {
-            if (string.IsNullOrWhiteSpace(url) || url.Length > 2048 ||
+            if (string.IsNullOrWhiteSpace(url) || url.Length > 2048 || url.Any(char.IsControl) || url.Contains('\\') ||
                 !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") ||
                 !string.IsNullOrEmpty(uri.UserInfo) || uri.Port is not (80 or 443))
                 throw new InvalidOperationException("Use a public HTTP(S) URL on port 80 or 443 without embedded credentials.");
@@ -192,7 +199,7 @@ namespace IFA.Infrastructure.Services
             throw new HttpRequestException("Could not connect to the public source address.", lastError);
         }
 
-        private async Task<(byte[] Content, string MediaType, string? Charset)> FetchAsync(Uri uri, CancellationToken ct, bool transcript = false)
+        private async Task<(byte[] Content, string MediaType, string? Charset)> FetchAsync(Uri uri, CancellationToken ct, bool transcript = false, bool allowMediaReference = false)
         {
             var client = _httpClientFactory.CreateClient("SourceIngestion");
             using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -202,6 +209,8 @@ namespace IFA.Infrastructure.Services
                 throw new InvalidOperationException($"The source returned HTTP {(int)response.StatusCode}.");
 
             var mediaType = response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? string.Empty;
+            if (allowMediaReference && mediaType is ("image/jpeg" or "image/png" or "image/webp" or "image/gif" or "video/mp4" or "video/webm" or "video/quicktime"))
+                return ([], mediaType, null); // Do not download or analyze media bodies.
             var supported = transcript
                 ? mediaType is "text/xml" or "application/xml" or "text/plain"
                 : mediaType is "application/pdf" or "text/html" or "application/xhtml+xml" or "text/plain";
@@ -257,7 +266,7 @@ namespace IFA.Infrastructure.Services
             return sb.ToString().Trim();
         }
 
-        private static string? ExtractYouTubeId(Uri uri)
+        internal static string? ExtractYouTubeId(Uri uri)
         {
             var host = uri.IdnHost.ToLowerInvariant();
             if (host is "youtu.be" or "www.youtu.be")

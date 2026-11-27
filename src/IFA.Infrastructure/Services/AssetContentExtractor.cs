@@ -13,7 +13,12 @@ namespace IFA.Infrastructure.Services
     public sealed class AssetContentExtractor : IAssetContentExtractor
     {
         private const int MaxCharacters = 250_000;
+        private const string Presentation = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        private const string WordDocument = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
         private readonly IImageOcrService _ocr;
+
+        public static bool IsTextDocument(string contentType) => contentType is
+            "application/pdf" or Presentation or WordDocument or "text/plain" or "text/markdown" or "text/vtt";
 
         public AssetContentExtractor(IImageOcrService ocr)
         {
@@ -41,18 +46,17 @@ namespace IFA.Infrastructure.Services
                 }
                 text = builder.ToString();
             }
-            else if (contentType == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                || fileName.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase))
+            else if (contentType is Presentation or WordDocument)
             {
-                text = ExtractPresentation(content, cancellationToken);
+                text = ExtractOfficeText(content, contentType == WordDocument, cancellationToken);
             }
             else if (contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
             {
                 text = await _ocr.ExtractTextAsync(content, contentType, cancellationToken);
             }
-            else if (contentType is "text/plain" or "text/markdown")
+            else if (contentType is "text/plain" or "text/markdown" or "text/vtt")
             {
-                using var reader = new StreamReader(content, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                using var reader = new StreamReader(content, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true, leaveOpen: true);
                 var buffer = new char[16 * 1024];
                 var builder = new StringBuilder();
                 int read;
@@ -62,6 +66,23 @@ namespace IFA.Infrastructure.Services
                     builder.Append(buffer, 0, read);
                 }
                 text = builder.ToString();
+                if (text.Any(ch => char.IsControl(ch) && !char.IsWhiteSpace(ch)))
+                    throw new InvalidOperationException("The uploaded document contains binary data, not readable text.");
+                if (contentType == "text/vtt")
+                {
+                    var blocks = text.ReplaceLineEndings("\n").Split("\n\n", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (blocks.Length == 0 || !blocks[0].StartsWith("WEBVTT", StringComparison.Ordinal))
+                        throw new InvalidOperationException("The uploaded caption file is not WebVTT.");
+                    var cues = new List<string>();
+                    foreach (var block in blocks.Skip(1))
+                    {
+                        var lines = block.Split('\n');
+                        if (lines[0].StartsWith("NOTE", StringComparison.Ordinal) || lines[0] is "STYLE" or "REGION") continue;
+                        var timing = Array.FindIndex(lines, line => line.Contains("-->", StringComparison.Ordinal));
+                        if (timing >= 0) cues.AddRange(lines.Skip(timing + 1));
+                    }
+                    text = string.Join('\n', cues);
+                }
             }
             else
             {
@@ -76,26 +97,31 @@ namespace IFA.Infrastructure.Services
             return text.Length <= MaxCharacters ? text : text[..MaxCharacters];
         }
 
-        private static string ExtractPresentation(Stream content, CancellationToken cancellationToken)
+        private static string ExtractOfficeText(Stream content, bool word, CancellationToken cancellationToken)
         {
             using var archive = new ZipArchive(content, ZipArchiveMode.Read, leaveOpen: true);
             var builder = new StringBuilder();
-            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
-            foreach (var entry in archive.Entries
-                .Where(entry => entry.FullName.StartsWith("ppt/slides/slide", StringComparison.Ordinal)
-                    && entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
-                .OrderBy(entry => entry.FullName, StringComparer.Ordinal))
+            const long maxXmlBytes = 16 * 1024 * 1024;
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = maxXmlBytes };
+            var entries = archive.Entries.Where(entry => word ? entry.FullName == "word/document.xml" :
+                    entry.FullName.StartsWith("ppt/slides/slide", StringComparison.Ordinal) && entry.FullName.EndsWith(".xml", StringComparison.Ordinal))
+                .OrderBy(entry => entry.FullName.Length).ThenBy(entry => entry.FullName, StringComparer.Ordinal).ToList();
+            if (entries.Count > 500 || entries.Sum(entry => entry.Length) > maxXmlBytes)
+                throw new InvalidOperationException("The document exceeds the text extraction limit.");
+            foreach (var entry in entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 using var stream = entry.Open();
                 using var reader = XmlReader.Create(stream, settings);
-                while (reader.Read() && builder.Length < MaxCharacters)
+                while (!reader.EOF && builder.Length < MaxCharacters)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "t")
                     {
                         var value = reader.ReadElementContentAsString();
                         if (!string.IsNullOrWhiteSpace(value)) builder.AppendLine(value);
                     }
+                    else reader.Read();
                 }
                 if (builder.Length >= MaxCharacters) break;
             }

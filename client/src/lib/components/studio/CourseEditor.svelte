@@ -1,6 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from 'svelte';
   import { beforeNavigate } from '$app/navigation';
+  import { session } from '$lib/stores/sessionStore';
   import {
     Loader2,
     Save,
@@ -21,8 +22,10 @@
     Copy,
     Globe
   } from 'lucide-svelte';
-  import { apiErrorMessage, coursesApi, educatorApi, type CourseDetailDto, type LiveSessionDto, type AssignmentDto, type QuizAuthoringDto, type CourseVisibility } from '$lib/api';
+  import { apiErrorMessage, assetsApi, coursesApi, educatorApi, type CourseDetailDto, type LiveSessionDto, type AssignmentDto, type QuizAuthoringDto, type CourseVisibility } from '$lib/api';
   import QuizEditor from './QuizEditor.svelte';
+  import LessonBlockEditor from './LessonBlockEditor.svelte';
+  import AssetUploader from '$lib/components/assets/AssetUploader.svelte';
 
   export let courseId: string;
   export let refreshKey = '';
@@ -48,7 +51,7 @@
   type ModuleDraft = {
     title: string;
     description: string;
-    lessons: Array<{ id: string; title: string; content: string; order: number; readingTimeMinutes: number; youTubeVideoId: string }>;
+    lessons: Array<{ id: string; title: string; content: string; order: number; readingTimeMinutes: number; youTubeVideoId: string; videoUrl: string; captionUrl: string; transcriptText: string; transcriptLanguage: string }>;
   };
   let moduleDrafts: Record<string, ModuleDraft> = {};
   let quizDrafts: Record<string, QuizAuthoringDto[]> = {};
@@ -168,7 +171,8 @@
             description: mod.summary,
             lessons: [...mod.lessons].sort((a, b) => a.lessonNumber - b.lessonNumber).map((lesson, order) => ({
               id: lesson.id, title: lesson.title, content: lesson.contentMarkdown || '', order: order + 1,
-              readingTimeMinutes: lesson.readingTimeMinutes, youTubeVideoId: lesson.youTubeVideoId || ''
+              readingTimeMinutes: lesson.readingTimeMinutes, youTubeVideoId: lesson.youTubeVideoId || '',
+              videoUrl: lesson.videoUrl || '', captionUrl: lesson.captionUrl || '', transcriptText: lesson.transcriptText || '', transcriptLanguage: lesson.transcriptLanguage || 'en'
             }))
           };
           savedModules[mod.id] = JSON.stringify(moduleDrafts[mod.id]);
@@ -243,6 +247,25 @@
 
   function toggleModule(moduleId: string) {
     expandedModules = { ...expandedModules, [moduleId]: !expandedModules[moduleId] };
+  }
+
+  async function addLessonAsset(moduleId: string, lessonIndex: number, asset: { assetId: string; fileName: string }) {
+    try {
+      await assetsApi.attachToCourse(asset.assetId, courseId);
+      const lesson = moduleDrafts[moduleId].lessons[lessonIndex];
+      const url = `/api/assets/${asset.assetId}/download`;
+      const isImage = /\.(png|jpe?g|webp|gif)$/i.test(asset.fileName);
+      const isVideo = /\.(mp4|webm)$/i.test(asset.fileName);
+      const isCaption = /\.vtt$/i.test(asset.fileName);
+      if (isVideo) lesson.videoUrl = url;
+      else if (isCaption) lesson.captionUrl = url;
+      else {
+        const block = isImage ? `![${asset.fileName}](${url})` : `[Download: ${asset.fileName}](${url})`;
+        lesson.content = `${lesson.content.trim()}\n\n${block}`.trim();
+      }
+      moduleDrafts = { ...moduleDrafts };
+      notice = `${asset.fileName} attached to ${lesson.title}.`;
+    } catch (cause) { error = apiErrorMessage(cause, 'The lesson asset could not be attached.'); }
   }
 
   async function handleAddModule() {
@@ -490,7 +513,7 @@
 
 <svelte:window on:beforeunload={beforeUnload} />
 
-<section class="bg-ifa-card rounded-2xl border border-ifa-border shadow-card overflow-hidden">
+<section class="course-editor-shell bg-ifa-card rounded-2xl border border-ifa-border shadow-card overflow-hidden">
   <!-- Header & Tab Navigation -->
   <div class="p-5 border-b border-ifa-border bg-ifa-card/80 backdrop-blur flex flex-wrap items-center justify-between gap-3">
     <div class="flex items-center gap-3">
@@ -499,11 +522,12 @@
       </div>
       <div>
         <h2 class="text-sm font-bold text-ifa-text-primary">Course Studio & Curriculum</h2>
-        <p class="text-xs text-ifa-text-secondary">Manage curriculum, live sessions, assignments, and branding.</p>
+        <p class="text-xs text-ifa-text-secondary">{courseId ? 'Manage curriculum, live sessions, assignments, and branding.' : 'Start a draft here, then build lessons, add assessments, and preview before publishing.'}</p>
       </div>
     </div>
 
     <!-- Quick Preview CTA -->
+    {#if courseId}
     <div class="flex flex-wrap items-center gap-2">
       <a
         href="/courses/{courseId}?preview=1"
@@ -530,8 +554,12 @@
         <button type="button" on:click={() => publish(false)} disabled={loading || writing || generationActive || dirty} class="px-3.5 py-2 rounded-xl bg-ifa-pine text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"><Globe class="w-3.5 h-3.5" />Publish Free</button>
       {/if}
     </div>
+    {/if}
   </div>
 
+  {#if !courseId}
+    <slot name="setup" />
+  {:else}
   <!-- Tabs -->
   <div class="flex overflow-x-auto whitespace-nowrap border-b border-ifa-border px-5 bg-ifa-bg/50">
     <button
@@ -780,14 +808,9 @@
                             </button>
                           </div>
                           <div>
-                            <label for="lesson-content-{lesson.id}" class="block text-[11px] font-semibold text-ifa-text-secondary mb-1">Lesson Content (Markdown)</label>
-                            <textarea
-                              id="lesson-content-{lesson.id}"
-                              bind:value={lesson.content}
-                              rows="6"
-                              placeholder="Lesson markdown content..."
-                              class="w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs font-mono text-ifa-text-primary focus:ring-1 focus:ring-ifa-pine resize-y"
-                            ></textarea>
+                            <p class="mb-1 text-[11px] font-semibold text-ifa-text-secondary">Visual lesson blocks</p>
+                            <LessonBlockEditor bind:value={lesson.content} disabled={readOnly || mutating} />
+                            {#if course?.workspaceId && $session.studioFeatures.assetUploads}<div class="mt-2"><AssetUploader purpose="CourseMaterial" workspaceId={course.workspaceId} {courseId} label="Upload image, video, document, or downloadable lesson resource" on:complete={(event) => addLessonAsset(mod.id, li, event.detail)} /></div>{/if}
                           </div>
                           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <label class="text-[11px] text-ifa-text-secondary">Reading Time (Minutes)
@@ -796,7 +819,14 @@
                             <label class="text-[11px] text-ifa-text-secondary">YouTube Video ID (Optional)
                               <input type="text" bind:value={lesson.youTubeVideoId} placeholder="11-character video ID" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
                             </label>
+                            <label class="text-[11px] text-ifa-text-secondary">Raw video URL (MP4/WebM)
+                              <input type="url" bind:value={lesson.videoUrl} placeholder="Upload above or paste an HTTPS URL" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
+                            </label>
+                            <label class="text-[11px] text-ifa-text-secondary">Caption track URL (WebVTT)
+                              <input type="url" bind:value={lesson.captionUrl} placeholder="Upload a .vtt file above or paste an HTTPS URL" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
+                            </label>
                           </div>
+                          <div class="grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]"><label class="text-[11px] text-ifa-text-secondary">Transcript language<input bind:value={lesson.transcriptLanguage} maxlength="16" placeholder="en" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" /></label><label class="text-[11px] text-ifa-text-secondary">Searchable transcript<textarea bind:value={lesson.transcriptText} rows="5" maxlength="100000" placeholder="Add an accurate transcript for captions, search, text-to-speech, and screen-reader access." class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary"></textarea></label></div>
                         </div>
                       {:else}
                         <p class="text-xs text-ifa-text-muted">No lessons yet. Add a lesson, write its content, and save the module.</p>
@@ -1245,4 +1275,9 @@
       </fieldset>
     {/if}
   </div>
+  {/if}
 </section>
+
+<style>
+  :global(.dark) .course-editor-shell{color:#17221c!important;background:#eee9de!important;border-color:#c9c2b3!important}:global(.dark) .course-editor-shell :global(.bg-ifa-card){background:#fbf8f1!important}:global(.dark) .course-editor-shell :global(.bg-ifa-card-muted),:global(.dark) .course-editor-shell :global(.bg-ifa-bg\/50){background:#e5dfd2!important}:global(.dark) .course-editor-shell :global(.text-ifa-text-primary){color:#17221c!important}:global(.dark) .course-editor-shell :global(.text-ifa-text-secondary){color:#4c574f!important}:global(.dark) .course-editor-shell :global(.text-ifa-text-muted){color:#68736b!important}:global(.dark) .course-editor-shell :global(input),:global(.dark) .course-editor-shell :global(textarea),:global(.dark) .course-editor-shell :global(select){color:#17221c!important;background:#fffdf8!important;border-color:#c9c2b3!important}
+</style>

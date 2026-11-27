@@ -172,7 +172,7 @@ namespace IFA.Infrastructure.Services
             return jobsFallback.Select(job => new JobLease(job.Id, token)).ToList();
         }
 
-        private async Task RunJobAsync(JobLease lease, CancellationToken stoppingToken)
+        internal async Task RunJobAsync(JobLease lease, CancellationToken stoppingToken)
         {
             Guid? moduleId = null;
             using var execution = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -319,7 +319,7 @@ namespace IFA.Infrastructure.Services
             Course course,
             CancellationToken cancellationToken)
         {
-            var payload = JsonSerializer.Deserialize<QueuedModuleGenerationPayload>(job.RequestJson ?? string.Empty)
+            var payload = JsonSerializer.Deserialize<QueuedModuleGenerationPayload>(job.RequestJson ?? string.Empty, JsonSerializerOptions.Web)
                 ?? throw new InvalidOperationException("The queued module generation request is invalid.");
             var authorization = services.GetRequiredService<IPlatformAuthorizationService>();
             if (job.ActorLearnerId != payload.LearnerId
@@ -343,6 +343,33 @@ namespace IFA.Infrastructure.Services
 
             module.GenerationStatus = ModuleGenerationStatus.Generating;
             await db.SaveChangesAsync(cancellationToken);
+
+            var analysis = await (from draft in db.AuthoringProjects join analyzed in db.AuthoringJobs on draft.Id equals analyzed.AuthoringProjectId
+                                  where draft.CourseId == course.Id && draft.Mode == AuthoringMode.Materials && analyzed.Kind == "AnalyzeSources"
+                                      && analyzed.State == AuthoringJobState.Succeeded
+                                  orderby analyzed.CompletedAt descending
+                                  select new { draft.Id, draft.WorkspaceId, analyzed.ResultJson }).FirstOrDefaultAsync(cancellationToken);
+            if (analysis != null && JsonSerializer.Deserialize<StudioMaterials.AnalysisResult>(analysis.ResultJson, JsonSerializerOptions.Web)?.Modules?
+                    .SingleOrDefault(item => item.ModuleId == module.Id) is { } plan)
+            {
+                var selected = plan.SourceIds.Select(id => project.Sources.SingleOrDefault(source => source.Id == id)
+                    ?? throw new InvalidOperationException("An assigned material no longer exists.")).ToList();
+                var uploads = db.AuthoringSources.Where(source => source.AuthoringProjectId == analysis.Id && source.AssetId.HasValue
+                        && source.LegacyProjectSourceId.HasValue && plan.SourceIds.Contains(source.LegacyProjectSourceId.Value))
+                    .Select(source => source.AssetId!.Value);
+                if (await db.Assets.AnyAsync(asset => uploads.Contains(asset.Id) && (asset.Status != AssetStatus.Clean || asset.Purpose != "CourseMaterial"
+                        || asset.WorkspaceId != analysis.WorkspaceId || asset.CleanStorageKey == null), cancellationToken))
+                    throw new InvalidOperationException("An assigned upload is no longer a clean course material.");
+                var accepted = SourceAnalysisService.GetAcceptedSources(selected);
+                var resources = selected.Where(source => source.Included || source.Status == "ReferenceOnly")
+                    .Select(source => StudioMaterials.ResourceLesson(source, module.Id, 0, UtcNow())).ToList();
+                return new PreparedJob(project.Id, module.Id, new JitModuleGenerationRequest
+                {
+                    CourseTitle = course.Title, ModuleNumber = module.ModuleNumber, ModuleTitle = module.Title, TargetGoal = module.Summary,
+                    KeyTopics = plan.Topics.Length == 0 ? [module.Title] : plan.Topics.ToList(),
+                    ResearchContext = SourceAnalysisService.BuildDigest(accepted)
+                }, resources);
+            }
 
             var researchService = services.GetRequiredService<IResearchService>();
             var adaptiveEngine = services.GetRequiredService<IAdaptiveEngine>();
@@ -428,6 +455,12 @@ namespace IFA.Infrastructure.Services
                 lesson.Module = null;
                 lesson.ModuleId = module.Id;
                 db.Add(lesson);
+            }
+            var lastNumber = generated.Lessons.Max(lesson => lesson.LessonNumber);
+            foreach (var resource in prepared.Resources ?? [])
+            {
+                resource.LessonNumber = ++lastNumber;
+                db.Add(resource);
             }
             foreach (var quiz in generated.Quizzes)
             {
@@ -685,9 +718,9 @@ namespace IFA.Infrastructure.Services
             {
                 return;
             }
-            var parent = await db.AuthoringJobs.SingleOrDefaultAsync(
-                candidate => candidate.Id == child.AuthoringJobId.Value,
-                cancellationToken);
+            var parent = db.Database.IsNpgsql()
+                ? await db.AuthoringJobs.FromSqlInterpolated($"SELECT * FROM \"AuthoringJobs\" WHERE \"Id\" = {child.AuthoringJobId.Value} FOR UPDATE").SingleOrDefaultAsync(cancellationToken)
+                : await db.AuthoringJobs.SingleOrDefaultAsync(candidate => candidate.Id == child.AuthoringJobId.Value, cancellationToken);
             if (parent == null)
             {
                 return;
@@ -783,7 +816,7 @@ namespace IFA.Infrastructure.Services
             value.Length <= length ? value : value[..length];
 
         internal sealed record JobLease(Guid JobId, Guid Token);
-        private sealed record PreparedJob(Guid ProjectId, Guid ModuleId, JitModuleGenerationRequest Request);
+        private sealed record PreparedJob(Guid ProjectId, Guid ModuleId, JitModuleGenerationRequest Request, List<Lesson>? Resources = null);
 
         internal sealed record ProjectStatusNotification(
             Guid LearnerId,

@@ -15,6 +15,7 @@ export interface SessionState {
 	educatorVerificationRequired: boolean;
 	roles: string[];
 	workspaces: LearnerMeDto['workspaces'];
+	studioFeatures: LearnerMeDto['studioFeatures'];
 	activeWorkspaceId: string | null;
 	avatarUrl: string | null;
 }
@@ -45,6 +46,7 @@ const initialState: SessionState = {
 	educatorVerificationRequired: false,
 	roles: [],
 	workspaces: [],
+	studioFeatures: { unifiedAuthoring: false, assetUploads: false, publicPresence: false },
 	activeWorkspaceId: null,
 	avatarUrl: null
 };
@@ -103,13 +105,15 @@ function apply(next: SessionState): SessionState {
 function applyMe(me: LearnerMeDto, demo: boolean): SessionState {
 	setPreferenceScope(me.id);
 	const workspaces = me.workspaces ?? [];
-	let activeWorkspaceId = workspaces[0]?.id ?? null;
+	const preferred = workspaces.find((workspace) => workspace.status === 'Verified' && (workspace.role === 'Owner' || workspace.role === 'Admin'))
+		?? workspaces.find((workspace) => workspace.status === 'Verified') ?? workspaces[0];
+	let activeWorkspaceId = preferred?.id ?? null;
 	if (typeof window !== 'undefined') {
 		const selected = window.localStorage.getItem('witforge.activeWorkspace');
 		if (selected && workspaces.some((workspace) => workspace.id === selected)) {
 			activeWorkspaceId = selected;
 		} else {
-			if (workspaces[0]) window.localStorage.setItem('witforge.activeWorkspace', workspaces[0].id);
+			if (preferred) window.localStorage.setItem('witforge.activeWorkspace', preferred.id);
 			else window.localStorage.removeItem('witforge.activeWorkspace');
 		}
 	}
@@ -126,6 +130,7 @@ function applyMe(me: LearnerMeDto, demo: boolean): SessionState {
 		educatorVerificationRequired: me.educatorVerificationRequired ?? false,
 		roles: me.roles ?? [me.role].filter(Boolean),
 		workspaces,
+		studioFeatures: me.studioFeatures ?? initialState.studioFeatures,
 		activeWorkspaceId,
 		avatarUrl: me.avatarUrl ?? null
 	});

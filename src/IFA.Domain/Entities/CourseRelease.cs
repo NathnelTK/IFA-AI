@@ -39,6 +39,10 @@ namespace IFA.Domain.Entities
         public string ContentMarkdown { get; set; } = string.Empty;
         public int ReadingTimeMinutes { get; set; }
         public string? YouTubeVideoId { get; set; }
+        public string? VideoUrl { get; set; }
+        public string? CaptionUrl { get; set; }
+        public string TranscriptText { get; set; } = string.Empty;
+        public string TranscriptLanguage { get; set; } = "en";
         public string AssetReferencesJson { get; set; } = "[]";
     }
 

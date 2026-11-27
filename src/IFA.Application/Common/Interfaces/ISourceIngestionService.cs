@@ -5,12 +5,11 @@ using IFA.Domain.Entities;
 namespace IFA.Application.Common.Interfaces
 {
     /// <summary>
-    /// Best-effort content extraction for a ProjectSource link. Never throws —
-    /// the source always ends up with a terminal Status (Extracted or Failed)
-    /// and, on failure, a FailureReason explaining why.
+    /// Extracts bounded public text; Studio may retain supported media as a reference
+    /// without treating it as evidence. Caller cancellation propagates.
     /// </summary>
     public interface ISourceIngestionService
     {
-        Task IngestAsync(ProjectSource source, CancellationToken ct = default);
+        Task IngestAsync(ProjectSource source, CancellationToken ct = default, bool allowMediaReference = false);
     }
 }

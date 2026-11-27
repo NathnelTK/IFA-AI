@@ -79,6 +79,8 @@ namespace IFA.Domain.Entities
         public Guid WorkspaceId { get; set; }
         public string Email { get; set; } = string.Empty;
         public WorkspaceMembershipRole Role { get; set; } = WorkspaceMembershipRole.Instructor;
+        public string CustomMessage { get; set; } = string.Empty;
+        public string CourseIdsJson { get; set; } = "[]";
         public byte[] TokenHash { get; set; } = [];
         public Guid InvitedByAccountId { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;

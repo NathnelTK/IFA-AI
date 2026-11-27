@@ -27,8 +27,12 @@ namespace IFA.API.Controllers
                 ["CourseMaterial"] = (250L * 1024 * 1024, [
                     "application/pdf",
                     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     "text/plain",
                     "text/markdown",
+                    "text/vtt",
+                    "video/mp4",
+                    "video/webm",
                     "image/jpeg",
                     "image/png",
                     "image/webp"
@@ -121,12 +125,18 @@ namespace IFA.API.Controllers
             }
             else
             {
-                if (!request.WorkspaceId.HasValue
-                    || !await _authorization.CanManageWorkspaceAsync(accountId, request.WorkspaceId.Value, cancellationToken))
+                if (request.CourseId.HasValue)
                 {
-                    return Forbid();
+                    var course = await _db.Courses.SingleOrDefaultAsync(candidate => candidate.Id == request.CourseId, cancellationToken);
+                    if (course?.WorkspaceId == null || course.WorkspaceId != request.WorkspaceId
+                        || !await _authorization.CanManageCourseAsync(accountId, course.Id, cancellationToken)) return Forbid();
+                    workspaceId = course.WorkspaceId.Value;
                 }
-                workspaceId = request.WorkspaceId.Value;
+                else
+                {
+                    if (!request.WorkspaceId.HasValue || !await _authorization.CanManageWorkspaceAsync(accountId, request.WorkspaceId.Value, cancellationToken)) return Forbid();
+                    workspaceId = request.WorkspaceId.Value;
+                }
                 visibility = AssetVisibility.Private;
             }
 
@@ -173,7 +183,7 @@ namespace IFA.API.Controllers
                     partSizeBytes = MultipartPartSizeBytes,
                     partCount = (int)Math.Ceiling(asset.SizeBytes / (double)MultipartPartSizeBytes),
                     upload.ExpiresAt,
-                    asset.Status
+                    Status = asset.Status.ToString()
                 });
             }
             else
@@ -191,7 +201,7 @@ namespace IFA.API.Controllers
                     uploadUrl = signed.Url,
                     requiredHeaders = signed.RequiredHeaders,
                     signed.ExpiresAt,
-                    asset.Status
+                    Status = asset.Status.ToString()
                 });
             }
         }
@@ -232,7 +242,7 @@ namespace IFA.API.Controllers
             if (upload == null) return NotFound();
             var asset = await _db.Assets.SingleAsync(candidate => candidate.Id == upload.AssetId, cancellationToken);
             if (asset.OwnerAccountId != accountId) return Forbid();
-            if (upload.State == "Completed") return Ok(new { asset.Id, asset.Status });
+            if (upload.State == "Completed") return Ok(new { asset.Id, Status = asset.Status.ToString() });
             if (upload.ExpiresAt <= UtcNow() || upload.State != "Pending")
             {
                 return Conflict(new { code = "upload_session_expired", message = "Start a new upload session." });
@@ -274,7 +284,7 @@ namespace IFA.API.Controllers
                 UpdatedAt = now
             });
             await _db.SaveChangesAsync(cancellationToken);
-            return Accepted(new { asset.Id, asset.Status });
+            return Accepted(new { asset.Id, Status = asset.Status.ToString() });
         }
 
         [HttpDelete("uploads/{uploadSessionId:guid}")]
@@ -318,7 +328,7 @@ namespace IFA.API.Controllers
                 asset.OriginalFileName,
                 asset.ContentType,
                 asset.SizeBytes,
-                asset.Status,
+                Status = asset.Status.ToString(),
                 asset.Visibility,
                 asset.RejectionCode,
                 asset.CreatedAt,
@@ -411,7 +421,7 @@ namespace IFA.API.Controllers
 
             var url = await _storage.CreateReadUrlAsync(
                 asset.CleanStorageKey,
-                asset.OriginalFileName,
+                asset.ContentType is "video/mp4" or "video/webm" or "image/jpeg" or "image/png" or "image/webp" or "text/vtt" ? null : asset.OriginalFileName,
                 TimeSpan.FromMinutes(_storageOptions.DownloadUrlMinutes),
                 cancellationToken);
             return Redirect(url);

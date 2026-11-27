@@ -20,6 +20,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\IFA.Infrastructure\IFA.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\IFA.API\IFA.API.csproj" />
+    <ProjectReference Include="..\IFA.Testing\IFA.Testing.csproj" />
   </ItemGroup>
 
 </Project>

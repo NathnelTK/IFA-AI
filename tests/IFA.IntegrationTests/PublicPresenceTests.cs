@@ -1,0 +1,132 @@
+using System.Security.Claims;
+using System.Text.Json;
+using IFA.API.Controllers;
+using IFA.Domain.Entities;
+using IFA.Infrastructure.Configuration;
+using IFA.Infrastructure.Data;
+using IFA.Infrastructure.Services;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace IFA.IntegrationTests;
+
+public sealed class PublicPresenceTests : IAsyncLifetime
+{
+    private readonly ApplicationDbContext _db = new(new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite("Data Source=:memory:").Options);
+    private readonly IOptions<FeatureOptions> _features = Options.Create(new FeatureOptions { Workspaces = true, PublicPresence = true, CustomDomains = true });
+    private readonly Learner _owner = new() { Name = "Solo educator", Email = "owner@example.test" };
+    private readonly EducatorWorkspace _solo = new() { Slug = "solo", Type = EducatorWorkspaceType.Individual, Status = EducatorWorkspaceStatus.Verified };
+    private readonly EducatorWorkspace _org = new() { Slug = "org", Type = EducatorWorkspaceType.Organization, Status = EducatorWorkspaceStatus.Verified };
+
+    public async Task InitializeAsync()
+    {
+        await _db.Database.OpenConnectionAsync();
+        await _db.Database.EnsureCreatedAsync();
+        _db.AddRange(_owner, _solo, _org, new AccountRoleGrant { AccountId = _owner.Id, Role = AccountRoleKind.Educator },
+            new WorkspaceMembership { AccountId = _owner.Id, WorkspaceId = _solo.Id, Role = WorkspaceMembershipRole.Owner },
+            new WorkspaceMembership { AccountId = _owner.Id, WorkspaceId = _org.Id, Role = WorkspaceMembershipRole.Admin });
+        await _db.SaveChangesAsync();
+    }
+
+    public Task DisposeAsync() => _db.DisposeAsync().AsTask();
+
+    private SiteManagementController Manager(Guid accountId) => new(_db, new PlatformAuthorizationService(_db, _features), _features, Options.Create(new CustomDomainOptions()), TimeProvider.System)
+    {
+        ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, accountId.ToString())], "test")) } }
+    };
+
+    private static JsonElement Body(IActionResult response) => JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(response).Value, JsonSerializerOptions.Web);
+
+    [Fact]
+    public async Task SoloProfileIsPrivateUntilPublishedAndUnpublishingAlsoRetiresPublicAliasAccess()
+    {
+        var manager = Manager(_owner.Id);
+        var reader = new PublicSitesController(_db, _features);
+        var fields = new SiteManagementController.EducatorProfileRequest {
+            Slug = "Field Notes", DisplayName = "Ada", Bio = "Teaching with field observations.",
+            LinksJson = """[{"label":"Atlas","url":"https://example.org/atlas"}]""", ExpertiseJson = """["Geology"]"""
+        };
+        Assert.Equal("Educator", Body(await manager.GetPresence(_solo.Id, default)).GetProperty("kind").GetString());
+        Assert.IsType<OkObjectResult>(await manager.SaveEducatorProfile(_solo.Id, fields, default));
+        Assert.IsType<NotFoundResult>(await reader.GetEducator("field-notes", default));
+
+        var courses = new[] { "Open", "Archived", "Private", "Unlisted", "Draft", "No release", "Other workspace" }
+            .Select(title => new Course { Title = title, WorkspaceId = title == "Other workspace" ? _org.Id : _solo.Id, IsPublished = title != "Draft",
+                IsPublic = title != "Private", IsArchived = title == "Archived", Visibility = title is "Private" or "Unlisted" ? title : "Public" }).ToList();
+        _db.AddRange(courses);
+        var releases = courses.Where(course => course.Title != "No release").Select(course => new CourseRelease { CourseId = course.Id, Title = course.Title, Version = 1, PublishedByAccountId = _owner.Id }).ToList();
+        _db.AddRange(releases);
+        await _db.SaveChangesAsync();
+        foreach (var release in releases) courses.Single(course => course.Id == release.CourseId).ActiveReleaseId = release.Id;
+        await _db.SaveChangesAsync();
+
+        Assert.IsType<NoContentResult>(await manager.PublishEducatorProfile(_solo.Id, default));
+        var live = Body(await reader.GetEducator("field-notes", default));
+        Assert.Equal(fields.Bio, live.GetProperty("bio").GetString());
+        Assert.Equal("Atlas", Assert.Single(live.GetProperty("links").EnumerateArray()).GetProperty("label").GetString());
+        Assert.Equal("Open", Assert.Single(live.GetProperty("courses").EnumerateArray()).GetProperty("title").GetString());
+
+        fields.Slug = "Atlas Studio";
+        fields.ThemeJson = """{"showCourses":false,"showExpertise":false}""";
+        Assert.IsType<OkObjectResult>(await manager.SaveEducatorProfile(_solo.Id, fields, default));
+        Assert.Equal("/e/atlas-studio", Assert.IsType<RedirectResult>(await reader.GetEducator("field-notes", default)).Url);
+        var updated = Body(await reader.GetEducator("atlas-studio", default));
+        Assert.Empty(updated.GetProperty("courses").EnumerateArray());
+        Assert.Empty(updated.GetProperty("expertise").EnumerateArray());
+        Assert.IsType<NoContentResult>(await manager.UnpublishEducatorProfile(_solo.Id, default));
+        Assert.IsType<NotFoundResult>(await reader.GetEducator("field-notes", default));
+        Assert.IsType<NotFoundResult>(await reader.GetEducator("atlas-studio", default));
+        Assert.Equal(fields.Bio, Body(await manager.GetPresence(_solo.Id, default)).GetProperty("profile").GetProperty("bio").GetString());
+    }
+
+    [Fact]
+    public async Task ManagementRequiresCorrectWorkspaceTypeMembershipAndVerification()
+    {
+        var manager = Manager(_owner.Id);
+        var fields = new SiteManagementController.EducatorProfileRequest { Slug = "ada", DisplayName = "Ada", Bio = "About Ada" };
+        Assert.IsType<ConflictObjectResult>(await manager.SaveEducatorProfile(_org.Id, fields, default));
+        Assert.IsType<ConflictObjectResult>(await manager.PublishEducatorProfile(_org.Id, default));
+        Assert.IsType<ConflictObjectResult>(await manager.SaveOrganizationSite(_solo.Id, new(), default));
+        Assert.IsType<ConflictObjectResult>(await manager.SaveOrganizationPage(_solo.Id, new(), default));
+        Assert.IsType<ConflictObjectResult>(await manager.PublishOrganizationSite(_solo.Id, default));
+        Assert.IsType<ConflictObjectResult>(await manager.AddDomain(_solo.Id, new(), default));
+        fields.LinksJson = """[{"label":"Unsupported","url":"ftp://example.org/notes"}]""";
+        Assert.IsType<BadRequestObjectResult>(await manager.SaveEducatorProfile(_solo.Id, fields, default));
+        fields.LinksJson = "[]";
+
+        var instructor = new Learner { Name = "Instructor", Email = "instructor@example.test" };
+        _db.AddRange(instructor, new AccountRoleGrant { AccountId = instructor.Id, Role = AccountRoleKind.Educator },
+            new WorkspaceMembership { AccountId = instructor.Id, WorkspaceId = _org.Id, Role = WorkspaceMembershipRole.Instructor });
+        await _db.SaveChangesAsync();
+        var other = Manager(instructor.Id);
+        Assert.IsType<ForbidResult>(await other.GetPresence(_org.Id, default));
+        Assert.IsType<ForbidResult>(await other.SaveEducatorProfile(_solo.Id, fields, default));
+        Assert.IsType<OkObjectResult>(await manager.SaveEducatorProfile(_solo.Id, fields, default));
+        Assert.IsType<NoContentResult>(await manager.PublishEducatorProfile(_solo.Id, default));
+        _solo.Status = EducatorWorkspaceStatus.Suspended;
+        await _db.SaveChangesAsync();
+        Assert.IsType<ForbidResult>(await manager.SaveEducatorProfile(_solo.Id, fields, default));
+        Assert.IsType<NotFoundResult>(await new PublicSitesController(_db, _features).GetEducator("ada", default));
+    }
+
+    [Fact]
+    public async Task OrganizationPagesStillPublishAndExposeNavigableNamedPageTypes()
+    {
+        var manager = Manager(_owner.Id);
+        var reader = new PublicSitesController(_db, _features);
+        Assert.IsType<OkObjectResult>(await manager.SaveOrganizationSite(_org.Id, new() { Slug = "field-lab", Name = "Field Lab" }, default));
+        Assert.IsType<ConflictObjectResult>(await manager.PublishOrganizationSite(_org.Id, default));
+        var types = new[] { "Home", "Courses", "Events", "Faq", "Privacy", "Terms" };
+        foreach (var type in types)
+            Assert.IsType<OkObjectResult>(await manager.SaveOrganizationPage(_org.Id, new() { PageType = type, NavigationOrder = Array.IndexOf(types, type), Title = type, SchemaJson = """{"sections":[{"type":"hero"}]}""" }, default));
+        Assert.IsType<NoContentResult>(await manager.PublishOrganizationSite(_org.Id, default));
+        foreach (var type in types)
+        {
+            var page = Body(await reader.GetOrganization("field-lab", type == "Home" ? null : type.ToLowerInvariant(), default));
+            Assert.Equal(type, page.GetProperty("page").GetProperty("pageType").GetString());
+            Assert.Equal(types, page.GetProperty("navigation").EnumerateArray().Select(item => item.GetProperty("pageType").GetString()));
+        }
+    }
+}

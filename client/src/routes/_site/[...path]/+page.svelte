@@ -1,6 +1,7 @@
 <script lang="ts">
   import { beginCentralSignIn } from '$lib/auth/pkce';
-  export let data: { site: any; basePath?: string };
+  import { page } from '$app/stores';
+  export let data: { site: any; basePath?: string; localSignIn?: boolean };
   $: site = data.site;
   $: sections = Array.isArray(site?.page?.schema?.sections) ? site.page.schema.sections : [];
 
@@ -18,12 +19,13 @@
 <div class="min-h-screen bg-ifa-bg text-ifa-text-primary" style={`--site-accent:${site.theme?.accent ?? '#176B4A'}`}>
   <header class="border-b border-ifa-border bg-ifa-card/95">
     <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-5 sm:px-6">
-      <a href="/" class="text-xl font-bold" style="color:var(--site-accent)">{site.name}</a>
+      <a href={data.basePath ?? '/'} class="text-xl font-bold" style="color:var(--site-accent)">{site.name}</a>
       <nav aria-label="Site navigation" class="flex flex-wrap gap-4 text-sm font-semibold text-slate-600">
         {#each site.navigation as item}
           <a href={href(item.pageType)} class="hover:text-slate-950">{item.title}</a>
         {/each}
-        <button type="button" on:click={() => beginCentralSignIn(location.pathname)} class="font-bold" style="color:var(--site-accent)">Sign in</button>
+        {#if data.localSignIn}<a href={`/login?redirect=${encodeURIComponent($page.url.pathname)}`} class="font-bold" style="color:var(--site-accent)">Sign in</a>
+        {:else}<button type="button" on:click={() => beginCentralSignIn(location.pathname)} class="font-bold" style="color:var(--site-accent)">Sign in</button>{/if}
       </nav>
     </div>
   </header>
@@ -48,7 +50,7 @@
             {#each site.courses ?? [] as course}
               <article class="overflow-hidden rounded-2xl border border-ifa-border bg-ifa-card shadow-sm">
                 {#if course.coverImageUrl}<img src={course.coverImageUrl} alt="" class="aspect-[16/9] w-full object-cover" />{/if}
-                <div class="p-5"><p class="text-xs font-bold uppercase tracking-wide" style="color:var(--site-accent)">{course.category}</p><h3 class="mt-2 text-lg font-bold">{course.title}</h3><p class="mt-2 line-clamp-3 text-sm text-ifa-text-secondary">{course.description}</p><a href={`https://witforge.com/courses/${course.id}`} class="mt-5 inline-flex font-bold" style="color:var(--site-accent)">View course</a></div>
+                <div class="p-5"><p class="text-xs font-bold uppercase tracking-wide" style="color:var(--site-accent)">{course.category}</p><h3 class="mt-2 text-lg font-bold">{course.title}</h3><p class="mt-2 line-clamp-3 text-sm text-ifa-text-secondary">{course.description}</p><a href={`${data.basePath ? '' : 'https://witforge.com'}/courses/${course.id}`} class="mt-5 inline-flex font-bold" style="color:var(--site-accent)">View course</a></div>
               </article>
             {/each}
           </div>

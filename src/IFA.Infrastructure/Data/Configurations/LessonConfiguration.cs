@@ -16,6 +16,10 @@ namespace IFA.Infrastructure.Data.Configurations
             builder.Property(l => l.ContentMarkdown).HasMaxLength(20000);
             builder.Property(l => l.YouTubeVideoId).HasMaxLength(32);
             builder.Property(l => l.YouTubeVideoTitle).HasMaxLength(400);
+            builder.Property(l => l.VideoUrl).HasMaxLength(2000);
+            builder.Property(l => l.CaptionUrl).HasMaxLength(2000);
+            builder.Property(l => l.TranscriptText).HasMaxLength(100000);
+            builder.Property(l => l.TranscriptLanguage).HasMaxLength(16).HasDefaultValue("en");
             builder.Property(l => l.ScholarxivCitationDoi).HasMaxLength(200);
             builder.Property(l => l.ScholarxivPaperTitle).HasMaxLength(600);
 

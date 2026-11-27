@@ -54,6 +54,10 @@ namespace IFA.Infrastructure.Data.Configurations
             builder.Property(lesson => lesson.Title).IsRequired().HasMaxLength(200);
             builder.Property(lesson => lesson.Summary).HasMaxLength(2000);
             builder.Property(lesson => lesson.YouTubeVideoId).HasMaxLength(64);
+            builder.Property(lesson => lesson.VideoUrl).HasMaxLength(2000);
+            builder.Property(lesson => lesson.CaptionUrl).HasMaxLength(2000);
+            builder.Property(lesson => lesson.TranscriptText).HasMaxLength(100000);
+            builder.Property(lesson => lesson.TranscriptLanguage).HasMaxLength(16).HasDefaultValue("en");
             builder.Property(lesson => lesson.AssetReferencesJson).HasColumnType("jsonb");
             builder.HasIndex(lesson => new { lesson.ReleaseModuleId, lesson.LessonNumber }).IsUnique();
             builder.HasIndex(lesson => new { lesson.ReleaseModuleId, lesson.SourceLessonId }).IsUnique();

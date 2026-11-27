@@ -1,5 +1,8 @@
 <script lang="ts">
-  import LegacyCourseEditorPage from '../../../[id]/+page.svelte';
+  import { page } from '$app/stores';
+  import StudioDraftEditor from '$lib/components/studio/StudioDraftEditor.svelte';
 </script>
 
-<LegacyCourseEditorPage />
+{#key $page.params.id}
+  <StudioDraftEditor id={$page.params.id ?? ''} />
+{/key}

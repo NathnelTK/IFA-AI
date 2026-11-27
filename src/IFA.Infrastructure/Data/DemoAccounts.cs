@@ -23,6 +23,7 @@ namespace IFA.Infrastructure.Data
             string[] Weaknesses);
 
         public const string DefaultPassword = "ifa12345";
+        internal const string EducatorEmail = "ermiyas@ifa.local";
 
         public static readonly DemoAccount[] All =
         {
@@ -43,7 +44,7 @@ namespace IFA.Infrastructure.Data
 
             new(
                 Name: "Ermiyas Eshetu",
-                Email: "ermiyas@ifa.local",
+                Email: EducatorEmail,
                 Password: DefaultPassword,
                 Role: "Educator",
                 AvatarUrl: "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100&h=100&fit=crop&crop=faces",

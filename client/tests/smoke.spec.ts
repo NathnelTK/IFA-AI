@@ -7,6 +7,9 @@ test.describe('frontend smoke', () => {
 		await expect(
 			anonymousPage.getByRole('heading', { level: 1, name: /Turn what you know into what people can become/ })
 		).toBeVisible();
+		await expect.poll(() => anonymousPage.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(false);
+		const clippedAudienceCards = await anonymousPage.locator('[data-audience-panel]').evaluateAll((panels) => panels.filter((panel) => panel.scrollHeight > panel.clientHeight + 1).length);
+		expect(clippedAudienceCards).toBe(0);
 
 		await anonymousPage
 			.getByRole('navigation')
@@ -75,6 +78,31 @@ test.describe('frontend smoke', () => {
 		await expect(educatorPage.getByRole('heading', { level: 1, name: /Courses are the center of gravity/ })).toBeVisible();
 		await expect(educatorPage.getByText('No courses match')).toBeVisible();
 		await expect(educatorPage.getByRole('link', { name: 'Courses', exact: true })).toBeVisible();
+	});
+
+	test('educator settings stay inside Studio and avoid learner profile dependencies', async ({ educatorPage }) => {
+		await educatorPage.goto('/studio/settings');
+		await expect(educatorPage.getByRole('heading', { level: 1, name: 'Settings built for teaching.' })).toBeVisible();
+		await expect(educatorPage.getByRole('link', { name: 'Manage team and roles' })).toBeVisible();
+		await expect(educatorPage.getByText('Profile settings could not be loaded')).toHaveCount(0);
+	});
+
+	test('course creation methods use independent workspaces and the Studio sidebar collapses', async ({ educatorPage }) => {
+		await educatorPage.goto('/studio/create');
+		await expect(educatorPage.getByRole('heading', { level: 1, name: 'Choose one focused way to begin.' })).toBeVisible();
+		await expect(educatorPage.getByRole('link', { name: /Manual creation/ })).toBeVisible();
+		await expect(educatorPage.getByRole('link', { name: /From materials/ })).toBeVisible();
+		await expect(educatorPage.getByRole('link', { name: /AI-assisted/ })).toBeVisible();
+
+		await educatorPage.getByRole('link', { name: /Manual creation/ }).click();
+		await expect(educatorPage).toHaveURL(/\/studio\/create\/manual$/);
+		await expect(educatorPage.getByRole('heading', { level: 1, name: 'Build every learning moment.' })).toBeVisible();
+		await expect(educatorPage.getByText('Material-based creation', { exact: true })).toHaveCount(0);
+
+		await educatorPage.getByRole('button', { name: 'Close navigation' }).click();
+		await expect(educatorPage.getByRole('complementary', { name: 'Studio navigation' })).toHaveCount(0);
+		await educatorPage.getByRole('button', { name: 'Expand navigation' }).click();
+		await expect(educatorPage.getByRole('complementary', { name: 'Studio navigation' })).toBeVisible();
 	});
 
 	test('educator can preview and apply a Canvas Studio design', async ({ educatorPage }) => {

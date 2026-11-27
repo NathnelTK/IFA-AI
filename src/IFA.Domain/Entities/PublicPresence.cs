@@ -42,7 +42,10 @@ namespace IFA.Domain.Entities
         Updates,
         Testimonials,
         Faq,
-        Contact
+        Contact,
+        Events,
+        Privacy,
+        Terms
     }
 
     public class OrganizationSitePage

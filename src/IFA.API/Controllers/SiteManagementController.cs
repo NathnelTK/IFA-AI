@@ -78,6 +78,28 @@ namespace IFA.API.Controllers
             [Required, StringLength(2048)] public string Url { get; set; } = string.Empty;
         }
 
+        [HttpGet("workspaces/{workspaceId:guid}/presence")]
+        public async Task<IActionResult> GetPresence(Guid workspaceId, CancellationToken cancellationToken)
+        {
+            if (!_features.PublicPresence) return NotFound();
+            var type = await ManagedWorkspaceTypeAsync(workspaceId, cancellationToken);
+            if (!type.HasValue) return Forbid();
+            if (type == EducatorWorkspaceType.Individual)
+            {
+                var profile = await _db.EducatorPublicProfiles.SingleOrDefaultAsync(candidate => candidate.WorkspaceId == workspaceId, cancellationToken);
+                return Ok(new { kind = "Educator", profile });
+            }
+            if (type != EducatorWorkspaceType.Organization) return NotFound();
+            var site = await _db.OrganizationSites.SingleOrDefaultAsync(candidate => candidate.WorkspaceId == workspaceId, cancellationToken);
+            var pages = site == null
+                ? []
+                : await _db.OrganizationSitePages.Where(page => page.OrganizationSiteId == site.Id)
+                    .OrderBy(page => page.NavigationOrder)
+                    .Select(page => new { page.Id, page.OrganizationSiteId, pageType = page.PageType.ToString(), page.IsVisible, page.NavigationOrder, page.Title, page.SchemaJson, page.UpdatedAt })
+                    .ToListAsync(cancellationToken);
+            return Ok(new { kind = "Organization", site, pages });
+        }
+
         [HttpPut("workspaces/{workspaceId:guid}/educator-profile")]
         public async Task<IActionResult> SaveEducatorProfile(
             Guid workspaceId,
@@ -85,21 +107,20 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            var actorId = await RequireWorkspaceAsync(workspaceId, cancellationToken);
-            if (!actorId.HasValue) return Forbid();
-            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == workspaceId, cancellationToken);
-            if (workspace.Type != EducatorWorkspaceType.Individual)
-                return Conflict(new { message = "Individual educator profiles and organization sites use separate schemas." });
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Individual, cancellationToken) is { } denied) return denied;
             var slug = NormalizeSlug(request.Slug);
-            if (slug == null || !ValidJson(request.ExpertiseJson, JsonValueKind.Array)
-                || !ValidJson(request.LinksJson, JsonValueKind.Array)
-                || !ValidJson(request.ThemeJson, JsonValueKind.Object))
+            if (slug == null || !ValidJson(request.ThemeJson, JsonValueKind.Object)
+                || !ValidJson(request.ExpertiseJson, JsonValueKind.Array, items => items.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String)))
                 return BadRequest(new { message = "The profile slug or structured fields are invalid." });
+            if (!ValidJson(request.LinksJson, JsonValueKind.Array, items => items.EnumerateArray().All(ValidWorkLink)))
+                return BadRequest(new { message = "Each work link must use an absolute HTTP or HTTPS URL without credentials." });
             if (await SlugUnavailableAsync("Educator", slug, workspaceId, cancellationToken))
                 return Conflict(new { message = "This public slug is reserved." });
 
             var now = UtcNow();
             var profile = await _db.EducatorPublicProfiles.SingleOrDefaultAsync(candidate => candidate.WorkspaceId == workspaceId, cancellationToken);
+            if (profile?.IsPublished == true && string.IsNullOrWhiteSpace(request.Bio))
+                return BadRequest(new { message = "A published profile needs an about section." });
             if (profile == null)
             {
                 profile = new EducatorPublicProfile { WorkspaceId = workspaceId, CreatedAt = now };
@@ -129,15 +150,23 @@ namespace IFA.API.Controllers
         }
 
         [HttpPost("workspaces/{workspaceId:guid}/educator-profile/publish")]
-        public async Task<IActionResult> PublishEducatorProfile(Guid workspaceId, CancellationToken cancellationToken)
+        public Task<IActionResult> PublishEducatorProfile(Guid workspaceId, CancellationToken cancellationToken) =>
+            SetEducatorPublicationAsync(workspaceId, true, cancellationToken);
+
+        [HttpPost("workspaces/{workspaceId:guid}/educator-profile/unpublish")]
+        public Task<IActionResult> UnpublishEducatorProfile(Guid workspaceId, CancellationToken cancellationToken) =>
+            SetEducatorPublicationAsync(workspaceId, false, cancellationToken);
+
+        private async Task<IActionResult> SetEducatorPublicationAsync(Guid workspaceId, bool publish, CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (!(await RequireWorkspaceAsync(workspaceId, cancellationToken)).HasValue) return Forbid();
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Individual, cancellationToken) is { } denied) return denied;
             var profile = await _db.EducatorPublicProfiles.SingleOrDefaultAsync(candidate => candidate.WorkspaceId == workspaceId, cancellationToken);
-            if (profile == null || string.IsNullOrWhiteSpace(profile.Bio))
+            if (profile == null && !publish) return NotFound();
+            if (profile == null || (publish && string.IsNullOrWhiteSpace(profile.Bio)))
                 return Conflict(new { message = "Complete the educator profile before publishing." });
-            profile.IsPublished = true;
-            profile.PublishedAt = UtcNow();
+            profile.IsPublished = publish;
+            profile.PublishedAt = publish ? UtcNow() : null;
             profile.UpdatedAt = UtcNow();
             await _db.SaveChangesAsync(cancellationToken);
             return NoContent();
@@ -150,11 +179,7 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            var actorId = await RequireWorkspaceAsync(workspaceId, cancellationToken);
-            if (!actorId.HasValue) return Forbid();
-            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == workspaceId, cancellationToken);
-            if (workspace.Type != EducatorWorkspaceType.Organization)
-                return Conflict(new { message = "Organization sites are available only to organization workspaces." });
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
             var slug = NormalizeSlug(request.Slug);
             if (slug == null || !ValidJson(request.ThemeJson, JsonValueKind.Object) || !ValidJson(request.SeoJson, JsonValueKind.Object))
                 return BadRequest(new { message = "The organization site fields are invalid." });
@@ -195,8 +220,8 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (!(await RequireWorkspaceAsync(workspaceId, cancellationToken)).HasValue) return Forbid();
-            if (!Enum.TryParse<OrganizationPageType>(request.PageType, true, out var pageType)
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
+            if (!Enum.TryParse<OrganizationPageType>(request.PageType, true, out var pageType) || !Enum.IsDefined(pageType)
                 || !ValidPageSchema(pageType, request.SchemaJson))
                 return BadRequest(new { message = "The bounded organization page schema is invalid." });
             if (pageType is OrganizationPageType.Home or OrganizationPageType.Courses && !request.IsVisible)
@@ -225,7 +250,7 @@ namespace IFA.API.Controllers
         public async Task<IActionResult> PublishOrganizationSite(Guid workspaceId, CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (!(await RequireWorkspaceAsync(workspaceId, cancellationToken)).HasValue) return Forbid();
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
             var site = await _db.OrganizationSites.SingleOrDefaultAsync(candidate => candidate.WorkspaceId == workspaceId, cancellationToken);
             if (site == null) return NotFound();
             var required = await _db.OrganizationSitePages
@@ -248,7 +273,7 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             if (!_features.CustomDomains) return NotFound();
-            if (!(await RequireWorkspaceAsync(workspaceId, cancellationToken)).HasValue) return Forbid();
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
             var host = NormalizeHost(request.Host);
             if (host == null || IsFirstPartyHost(host)) return BadRequest(new { message = "Use an exact custom hostname outside Witforge-owned domains." });
             if (await _db.CustomDomains.AnyAsync(domain => domain.Host == host, cancellationToken))
@@ -290,7 +315,7 @@ namespace IFA.API.Controllers
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (!(await RequireWorkspaceAsync(workspaceId, cancellationToken)).HasValue) return Forbid();
+            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
             if (!Uri.TryCreate(request.Url, UriKind.Absolute, out var uri)
                 || uri.Scheme != "https"
                 || !string.IsNullOrEmpty(uri.UserInfo)
@@ -321,10 +346,19 @@ namespace IFA.API.Controllers
             });
         }
 
-        private async Task<Guid?> RequireWorkspaceAsync(Guid workspaceId, CancellationToken cancellationToken)
+        private async Task<EducatorWorkspaceType?> ManagedWorkspaceTypeAsync(Guid workspaceId, CancellationToken cancellationToken)
         {
             var accountId = await GetCurrentLearnerIdAsync(_db);
-            return await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken) ? accountId : null;
+            if (!await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken)) return null;
+            return await _db.EducatorWorkspaces.Where(workspace => workspace.Id == workspaceId && workspace.Status == EducatorWorkspaceStatus.Verified)
+                .Select(workspace => (EducatorWorkspaceType?)workspace.Type).SingleOrDefaultAsync(cancellationToken);
+        }
+
+        private async Task<IActionResult?> RequireTypeAsync(Guid workspaceId, EducatorWorkspaceType required, CancellationToken cancellationToken)
+        {
+            var actual = await ManagedWorkspaceTypeAsync(workspaceId, cancellationToken);
+            if (!actual.HasValue) return Forbid();
+            return actual == required ? null : Conflict(new { message = $"This action requires an {required.ToString().ToLowerInvariant()} workspace." });
         }
 
         private async Task<bool> SlugUnavailableAsync(
@@ -359,12 +393,14 @@ namespace IFA.API.Controllers
                     OrganizationPageType.Testimonials => new[] { "hero", "testimonials" },
                     OrganizationPageType.Faq => new[] { "hero", "faq" },
                     OrganizationPageType.Contact => new[] { "hero", "contact", "richText" },
+                    OrganizationPageType.Events or OrganizationPageType.Privacy or OrganizationPageType.Terms => new[] { "hero", "richText" },
                     _ => Array.Empty<string>()
                 };
                 foreach (var section in sections.EnumerateArray())
                 {
                     if (section.ValueKind != JsonValueKind.Object
                         || !section.TryGetProperty("type", out var type)
+                        || type.ValueKind != JsonValueKind.String
                         || !allowed.Contains(type.GetString(), StringComparer.Ordinal)) return false;
                     if (section.GetRawText().Length > 10_000) return false;
                 }
@@ -376,12 +412,18 @@ namespace IFA.API.Controllers
             }
         }
 
-        private static bool ValidJson(string value, JsonValueKind kind)
+        private static bool ValidWorkLink(JsonElement link) => link.ValueKind == JsonValueKind.Object
+            && link.TryGetProperty("url", out var url) && url.ValueKind == JsonValueKind.String
+            && Uri.TryCreate(url.GetString(), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+            && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo)
+            && (!link.TryGetProperty("label", out var label) || label.ValueKind is JsonValueKind.String or JsonValueKind.Null);
+
+        private static bool ValidJson(string value, JsonValueKind kind, Func<JsonElement, bool>? validate = null)
         {
             try
             {
                 using var document = JsonDocument.Parse(value);
-                return document.RootElement.ValueKind == kind;
+                return document.RootElement.ValueKind == kind && (validate == null || validate(document.RootElement));
             }
             catch (JsonException)
             {

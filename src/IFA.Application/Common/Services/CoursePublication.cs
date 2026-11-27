@@ -6,7 +6,8 @@ public static class CoursePublication
 {
     public static List<string> Validate(Course course)
     {
-        var errors = new List<string>();
+            var errors = new List<string>();
+            if (course.IsArchived) errors.Add("Restore the archived course before publishing.");
         if (string.IsNullOrWhiteSpace(course.Title)) errors.Add("Enter a course title.");
         if (string.IsNullOrWhiteSpace(course.Description)) errors.Add("Add a course description.");
         if (string.IsNullOrWhiteSpace(course.Category)) errors.Add("Choose a category.");
