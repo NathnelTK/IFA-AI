@@ -7,7 +7,7 @@ namespace IFA.Application.Courses.Services
 {
     public interface ICourseSharingService
     {
-        Task<ShareCourseResult> ShareCourseAsync(ShareCourseCommand command);
+        Task<ShareCourseResult> ShareCourseAsync(ShareCourseCommand command, CancellationToken cancellationToken = default);
         Task<bool> EnrollViaShareCodeAsync(
             string shareCode,
             Guid learnerId,

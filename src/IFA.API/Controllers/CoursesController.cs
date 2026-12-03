@@ -166,6 +166,14 @@ namespace IFA.API.Controllers
             var learnerId = await GetOptionalLearnerIdAsync(_context);
             var access = await CourseAccess.GetAsync(_context, id, learnerId, HttpContext.RequestAborted);
             access.RequireMetadata();
+            var contentProtectionEnabled = access.HasContentAccess && course.ContentProtectionEnabled;
+            if (access.HasContentAccess && !access.IsOwner && access.Enrollment?.ReleaseId is Guid releaseId)
+            {
+                var snapshotJson = await _context.CourseReleases.Where(r => r.Id == releaseId && r.CourseId == id)
+                    .Select(r => r.SnapshotJson).SingleOrDefaultAsync(HttpContext.RequestAborted);
+                using var snapshot = JsonDocument.Parse(snapshotJson ?? "{}");
+                contentProtectionEnabled = CourseReleaseService.ReadContentProtection(snapshot.RootElement);
+            }
             var progress = await CourseProgress.GetAsync(_context, course,
                 access.IsOwner || access.Enrollment == null ? null : learnerId, HttpContext.RequestAborted);
             var assignmentCount = await _context.Assignments.CountAsync(assignment => assignment.CourseId == id);
@@ -209,6 +217,7 @@ namespace IFA.API.Controllers
                 course.RequirePassingQuizzes,
                 course.CourseAssistantEnabled,
                 course.AwardsCertificate,
+                contentProtectionEnabled,
                 course.EnrollmentLimit,
                 course.EnrollmentOpensAt,
                 course.EnrollmentClosesAt,
@@ -282,7 +291,7 @@ namespace IFA.API.Controllers
         public async Task<IActionResult> EnrollCourse(Guid id)
         {
             var learnerId = await GetCurrentLearnerIdAsync(_context);
-            var enrollment = await CourseAccess.EnrollAsync(_context, id, learnerId, ct: HttpContext.RequestAborted);
+            var enrollment = await CourseAccess.EnrollAsync(_context, id, learnerId, ct: HttpContext.RequestAborted, paymentsEnabled: _features.Payments);
             return Ok(new { courseId = enrollment.CourseId, status = enrollment.Status, paymentRequired = enrollment.Status == "PendingPayment", success = true });
         }
 
@@ -475,32 +484,48 @@ namespace IFA.API.Controllers
             return Ok(results);
         }
 
+        public sealed class ShareCourseRequest { public string? RecipientEmail { get; set; } }
+        public sealed class InvitationRequest { public string Token { get; set; } = string.Empty; }
+
         [HttpPost("{id}/share")]
-        public async Task<IActionResult> ShareCourse(Guid id)
+        [EnableRateLimiting("notifications")]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> ShareCourse(Guid id,
+            [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ShareCourseRequest? request = null)
         {
             var learnerId = await GetCurrentLearnerIdAsync(_context);
             var result = await _sharingService.ShareCourseAsync(new ShareCourseCommand
             {
                 CourseId = id,
-                SharedByLearnerId = learnerId
-            });
+                SharedByLearnerId = learnerId,
+                RecipientEmail = request?.RecipientEmail
+            }, HttpContext.RequestAborted);
 
             await _activityService.RecordActivityAsync(
                 learnerId,
                 "course_shared",
-                "Shared course invite",
-                $"Generated share invite code: {result.ShareCode}");
+                "Created course invitation",
+                "Created a course invitation.", ct: HttpContext.RequestAborted);
 
             return Ok(result);
         }
 
         [HttpGet("join/{code}")]
         [AllowAnonymous]
-        public async Task<IActionResult> PreviewJoinCourse(string code)
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public Task<IActionResult> PreviewJoinCourse(string code) => PreviewAsync(code, null);
+
+        [HttpPost("invitations/preview")]
+        [AllowAnonymous]
+        [RequestSizeLimit(2048)]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> PreviewInvitation([FromBody] InvitationRequest request) =>
+            await PreviewAsync(request.Token, await GetOptionalLearnerIdAsync(_context));
+
+        private async Task<IActionResult> PreviewAsync(string code, Guid? recipientId)
         {
-            var (course, invite) = await CourseAccess.ResolveShareAsync(_context, code, HttpContext.RequestAborted);
-            if (invite?.IsAccepted == true) return NotFound(new { message = "This invitation has already been used." });
-            var moduleCount = await _context.Modules.CountAsync(m => m.CourseId == course.Id);
+            var (course, invite) = await CourseAccess.ResolveShareAsync(_context, code, HttpContext.RequestAborted, recipientId);
+            var moduleCount = await _context.Modules.CountAsync(m => m.CourseId == course.Id, HttpContext.RequestAborted);
 
             return Ok(new
             {
@@ -523,12 +548,19 @@ namespace IFA.API.Controllers
         }
 
         [HttpPost("join/{code}")]
-        public async Task<IActionResult> JoinCourse(string code)
+        public Task<IActionResult> JoinCourse(string code) => JoinAsync(code, fragmentLink: false);
+
+        [HttpPost("invitations/redeem")]
+        [RequestSizeLimit(2048)]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public Task<IActionResult> RedeemInvitation([FromBody] InvitationRequest request) => JoinAsync(request.Token, fragmentLink: true);
+
+        private async Task<IActionResult> JoinAsync(string code, bool fragmentLink)
         {
             var learnerId = await GetCurrentLearnerIdAsync(_context);
 
-            var (course, invite) = await CourseAccess.ResolveShareAsync(_context, code, HttpContext.RequestAborted);
-            var enrollment = await CourseAccess.EnrollAsync(_context, course.Id, learnerId, invite?.Id, HttpContext.RequestAborted);
+            var (course, invite) = await CourseAccess.ResolveShareAsync(_context, code, HttpContext.RequestAborted, fragmentLink ? learnerId : null);
+            var enrollment = await CourseAccess.EnrollAsync(_context, course.Id, learnerId, invite?.Id, HttpContext.RequestAborted, _features.Payments);
             return Ok(new { success = true, courseId = course.Id, status = enrollment.Status, paymentRequired = enrollment.Status == "PendingPayment" });
         }
 

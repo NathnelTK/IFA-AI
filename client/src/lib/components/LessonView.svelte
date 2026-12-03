@@ -4,6 +4,7 @@
   import type { Lesson } from '$lib/types';
   import { renderMarkdown } from '$lib/utils/markdown';
   import AccessibleLessonMedia from '$lib/components/course/AccessibleLessonMedia.svelte';
+  import ProtectedCourseContent from '$lib/components/course/ProtectedCourseContent.svelte';
 
   export let lesson: Lesson;
   export let moduleTitle: string;
@@ -11,6 +12,7 @@
   export let readOnly = false;
   export let completing = false;
   export let completionError = '';
+  export let contentProtectionEnabled = false;
 
   $: bodyHtml = renderMarkdown(lesson.contentMarkdown || (lesson.content ?? []).join('\n\n'));
 
@@ -51,15 +53,17 @@
       </div>
     </div>
 
-    <AccessibleLessonMedia title={lesson.youTubeVideoTitle ?? lesson.title} youTubeVideoId={lesson.youTubeVideoId} videoUrl={lesson.videoUrl} captionUrl={lesson.captionUrl} transcriptText={lesson.transcriptText ?? ''} transcriptLanguage={lesson.transcriptLanguage ?? 'en'} />
+    <ProtectedCourseContent enabled={contentProtectionEnabled}>
+      <AccessibleLessonMedia title={lesson.youTubeVideoTitle ?? lesson.title} youTubeVideoId={lesson.youTubeVideoId} videoUrl={lesson.videoUrl} captionUrl={lesson.captionUrl} transcriptText={lesson.transcriptText ?? ''} transcriptLanguage={lesson.transcriptLanguage ?? 'en'} />
 
-    <!-- Lesson body -->
-    <div class="prose prose-sm md:prose-base max-w-none dark:prose-invert prose-headings:text-ifa-text-primary prose-headings:font-bold prose-a:text-ifa-pine prose-strong:text-ifa-text-primary prose-code:text-ifa-pine prose-img:rounded-xl prose-img:border prose-img:border-ifa-border">
-      <p class="lead text-sm font-medium text-ifa-text-secondary italic">{lesson.summary}</p>
-      {#if bodyHtml}
-        {@html bodyHtml}
-      {/if}
-    </div>
+      <!-- Lesson body -->
+      <div class="prose prose-sm md:prose-base max-w-none dark:prose-invert prose-headings:text-ifa-text-primary prose-headings:font-bold prose-a:text-ifa-pine prose-strong:text-ifa-text-primary prose-code:text-ifa-pine prose-img:rounded-xl prose-img:border prose-img:border-ifa-border">
+        <p class="lead text-sm font-medium text-ifa-text-secondary italic">{lesson.summary}</p>
+        {#if bodyHtml}
+          {@html bodyHtml}
+        {/if}
+      </div>
+    </ProtectedCourseContent>
 
     <!-- Actions -->
     {#if completionError}<p role="alert" class="text-sm text-red-700">{completionError}</p>{/if}

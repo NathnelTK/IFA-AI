@@ -8,8 +8,14 @@
   export let courseId: string | undefined = undefined;
   export let accept = purpose === 'CourseMaterial' ? '.pdf,.docx,.pptx,.txt,.md,.vtt,.mp4,.webm,.jpg,.jpeg,.png,.webp' : '';
   export let label = 'Upload file';
+  export let multiple = purpose !== 'CourseCover';
 
-  const dispatch = createEventDispatcher<{ complete: { assetId: string; fileName: string }; busy: boolean }>();
+  const dispatch = createEventDispatcher<{ complete: { assetId: string; fileName: string; contentType: string }; busy: boolean }>();
+  const fallbackTypes: Record<string, string> = {
+    pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', txt: 'text/plain',
+    md: 'text/markdown', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp'
+  };
   let disposed = false;
   onDestroy(() => { disposed = true; });
   let progress = 0;
@@ -37,13 +43,18 @@
     progress = 0;
     message = '';
     status = 'hashing';
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    const mediaType = ({ vtt: 'text/vtt', mp4: 'video/mp4', webm: 'video/webm' } as Record<string, string>)[ext];
+    const contentType = (purpose === 'CourseMaterial' && mediaType) || file.type || fallbackTypes[ext] || 'application/octet-stream';
+    if (purpose === 'CourseMaterial' && ['video/mp4', 'video/webm', 'text/vtt'].includes(contentType) && file.size > (contentType === 'text/vtt' ? 1 : 250) * 1024 * 1024)
+      throw new Error(contentType === 'text/vtt' ? 'WebVTT files must be at most 1 MiB.' : 'Lesson videos must be at most 250 MiB.');
     const sha256 = await digest(file);
     const session = await assetsApi.createUpload({
       workspaceId,
       courseId,
       purpose,
       fileName: file.name,
-      contentType: file.type || ({ md: 'text/markdown', vtt: 'text/vtt', webm: 'video/webm' } as Record<string, string>)[file.name.split('.').pop()?.toLowerCase() ?? ''] || 'application/octet-stream',
+      contentType,
       sizeBytes: file.size,
       sha256
     });
@@ -65,7 +76,7 @@
     status = 'scanning';
     await waitForScan(queued.id);
     status = 'complete';
-    if (!disposed) dispatch('complete', { assetId: queued.id, fileName: file.name });
+    if (!disposed) dispatch('complete', { assetId: queued.id, fileName: file.name, contentType });
   }
 
   async function digest(file: File): Promise<string> {
@@ -136,7 +147,7 @@
   <label class="flex cursor-pointer items-center gap-3 text-sm font-semibold text-ifa-text-primary focus-within:ring-2 focus-within:ring-ifa-pine">
     <span class="grid h-10 w-10 place-items-center rounded-lg bg-ifa-card text-ifa-pine"><UploadCloud class="h-5 w-5" /></span>
     <span>{label}</span>
-    <input type="file" {accept} multiple={purpose !== 'CourseCover'} on:change={selectFile} disabled={status !== 'idle' && status !== 'complete' && status !== 'error'} class="sr-only" />
+    <input type="file" {accept} {multiple} on:change={selectFile} disabled={status !== 'idle' && status !== 'complete' && status !== 'error'} class="sr-only" />
   </label>
   {#if status !== 'idle'}
     <div class="mt-3" aria-live="polite">

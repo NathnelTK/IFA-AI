@@ -84,7 +84,7 @@ namespace IFA.Infrastructure.Services
             var token = Guid.NewGuid();
             // An interrupted last attempt otherwise remains Running forever and cannot be retried from Studio.
             var expiredAt = UtcNow();
-            var exhausted = await db.AuthoringJobs.AsNoTracking().Where(job => job.Kind == "AnalyzeSources" && job.State == AuthoringJobState.Running
+            var exhausted = await db.AuthoringJobs.AsNoTracking().Where(job => (job.Kind == "AnalyzeSources" || job.Kind == StudioMaterials.OutlineJob) && job.State == AuthoringJobState.Running
                     && job.LeaseExpiresAt < expiredAt && job.LeaseToken.HasValue && job.AttemptCount >= job.MaxAttempts)
                 .Select(job => new { job.Id, Token = job.LeaseToken!.Value }).Take(_options.Authoring.MaxInFlight).ToListAsync(cancellationToken);
             foreach (var item in exhausted)
@@ -168,6 +168,7 @@ namespace IFA.Infrastructure.Services
                         await GenerateCourseDraftAsync(scope.ServiceProvider, db, job, lease, execution.Token);
                         break;
                     case "AnalyzeSources":
+                    case StudioMaterials.OutlineJob:
                         await AnalyzeSourcesAsync(scope.ServiceProvider, db, job, lease, execution.Token);
                         break;
                     default:
@@ -260,9 +261,19 @@ namespace IFA.Infrastructure.Services
                 .SingleAsync(candidate => candidate.Id == legacyProjectId, cancellationToken);
             var course = await db.Courses
                 .SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
-            if (course.IsPublished || course.IsArchived || project.State != AuthoringProjectState.Analyzing
+            var building = job.Kind == StudioMaterials.OutlineJob;
+            if (!job.ActorAccountId.HasValue || !await services.GetRequiredService<IPlatformAuthorizationService>().CanManageCourseAsync(job.ActorAccountId.Value, course.Id, cancellationToken))
+                throw new InvalidOperationException("An active course manager must retry this material job.");
+            if (project.Mode != AuthoringMode.Materials || course.IsPublished || course.IsArchived || course.WorkspaceId != project.WorkspaceId
+                || legacy.CourseId != course.Id || legacy.WorkspaceId != project.WorkspaceId
+                || project.State != (building ? AuthoringProjectState.BuildingOutline : AuthoringProjectState.Analyzing)
                 || await db.Modules.AnyAsync(module => module.CourseId == course.Id, cancellationToken))
                 throw new InvalidOperationException("Only an unpublished material draft without an outline can be analyzed.");
+            if (building && (!job.ParentJobId.HasValue || !await db.AuthoringJobs.AnyAsync(parent => parent.Id == job.ParentJobId && parent.AuthoringProjectId == project.Id
+                    && parent.Kind == "AnalyzeSources" && parent.State == AuthoringJobState.Succeeded, cancellationToken)))
+                throw new InvalidOperationException("A reviewed analysis is required before building an outline.");
+            var hasFindings = await db.SourceConflicts.AnyAsync(c => c.ProjectId == legacy.Id && c.ResolvedAt == null, cancellationToken);
+            if (building && hasFindings) throw new InvalidOperationException("Every source finding must be reviewed before building the outline.");
 
             var selected = await db.AuthoringSources.Where(source => source.AuthoringProjectId == project.Id)
                 .OrderBy(source => source.CreatedAt).ThenBy(source => source.Id).ToListAsync(cancellationToken);
@@ -287,6 +298,16 @@ namespace IFA.Infrastructure.Services
             {
                 var material = legacy.Sources.SingleOrDefault(item => item.Id == source.LegacyProjectSourceId);
                 if (material is { Included: false } && material.Status != "ReferenceOnly") continue;
+                if (building || hasFindings)
+                {
+                    // Use exactly the snapshot the educator reviewed, even if a newer derivative is available.
+                    if (material == null || !(material.Included && material.Status == "Extracted" && !string.IsNullOrWhiteSpace(material.ExtractedContent)
+                          || !material.Included && material.Status == "ReferenceOnly") || source.Kind == AuthoringSourceKind.Asset
+                          && (!_features.AssetUploads || !source.AssetId.HasValue || !assets.ContainsKey(source.AssetId.Value)))
+                        throw new InvalidOperationException("A reviewed source is no longer available in this workspace. No outline was created.");
+                    materials.Add(new(source, material));
+                    continue;
+                }
                 if (source.Kind == AuthoringSourceKind.Asset)
                 {
                     if (!_features.AssetUploads || source.AssetId is not Guid assetId || !assets.TryGetValue(assetId, out var asset))
@@ -382,19 +403,27 @@ namespace IFA.Infrastructure.Services
             if (waiting) return;
             if (materials.Count == 0) throw new InvalidOperationException("The draft has no included material.");
 
-            CourseBlueprintDocument? blueprint = null;
-            if (materials.Any(item => item.Material.Included))
-            {
-                var evidence = new EducatorProject { Id = legacy.Id, Title = course.Title, Description = course.Description,
-                    Sources = materials.Where(item => item.Material.Included).Select(item => item.Material).ToList() };
-                await services.GetRequiredService<ISourceAnalysisService>().AnalyzeAsync(evidence, cancellationToken);
-                var saved = await services.GetRequiredService<IBlueprintService>().GenerateAsync(evidence, cancellationToken);
-                blueprint = BlueprintService.Parse(saved.Json, evidence.Sources) ?? throw new InvalidOperationException("The source blueprint could not be read.");
-            }
-            await db.Entry(job).ReloadAsync(cancellationToken);
-            if (job.LeaseToken != lease.Token || job.State != AuthoringJobState.Running) return;
+            var evidence = new EducatorProject { Id = legacy.Id, Title = course.Title, Description = course.Description,
+                Sources = materials.Where(item => item.Material.Included).Select(item => item.Material).ToList() };
+            var review = !building && (evidence.Sources.Count > 0 || hasFindings);
+            // An interrupted older worker may already have persisted real findings. Never clear them on retry.
+            var findings = review && !hasFindings ? await services.GetRequiredService<ISourceAnalysisService>().InspectAsync(evidence, cancellationToken) : [];
+            var blueprint = building && evidence.Sources.Count > 0 ? await services.GetRequiredService<IBlueprintService>().ProposeAsync(evidence, cancellationToken) : null;
+
+            // Lock the still-owned job only for the checkpoint write, never during a provider call.
+            await using var checkpoint = await db.Database.BeginTransactionAsync(cancellationToken);
+            if (await db.AuthoringJobs.Where(item => item.Id == job.Id && item.State == AuthoringJobState.Running && item.LeaseToken == lease.Token)
+                    .ExecuteUpdateAsync(update => update.SetProperty(item => item.UpdatedAt, UtcNow()), cancellationToken) != 1) return;
             if (await db.Modules.AnyAsync(module => module.CourseId == course.Id, cancellationToken))
                 throw new InvalidOperationException("The course outline changed while source analysis was running.");
+            if (review)
+            {
+                db.SourceConflicts.AddRange(findings);
+                await MarkSucceededAsync(db, project, job, AuthoringProjectState.AwaitingSourceReview, cancellationToken);
+                await checkpoint.CommitAsync(cancellationToken);
+                return;
+            }
+            if (blueprint != null) await BlueprintService.StageAsync(db, legacy.Id, blueprint, cancellationToken);
             var constraints = await db.CourseGenerationRequests.Where(request => request.AuthoringProjectId == project.Id)
                 .Select(request => request.ConstraintsJson).SingleOrDefaultAsync(cancellationToken) ?? "{}";
             var plans = new List<StudioMaterials.ModulePlan>();
@@ -414,6 +443,7 @@ namespace IFA.Infrastructure.Services
             course.UpdatedAt = UtcNow();
             job.ResultJson = JsonSerializer.Serialize(new StudioMaterials.AnalysisResult(project.Id, course.Id, plans), JsonOptions);
             await MarkSucceededAsync(db, project, job, blueprint == null ? AuthoringProjectState.Reviewing : AuthoringProjectState.AwaitingApproval, cancellationToken);
+            await checkpoint.CommitAsync(cancellationToken);
         }
 
         private async Task MarkSucceededAsync(
@@ -426,7 +456,7 @@ namespace IFA.Infrastructure.Services
             var now = UtcNow();
             job.State = AuthoringJobState.Succeeded;
             job.ProgressPercent = 100;
-            if (job.Kind != "AnalyzeSources") job.ResultJson = JsonSerializer.Serialize(new { projectId = project.Id, courseId = project.CourseId }, JsonOptions);
+            if (job.Kind is not ("AnalyzeSources" or StudioMaterials.OutlineJob)) job.ResultJson = JsonSerializer.Serialize(new { projectId = project.Id, courseId = project.CourseId }, JsonOptions);
             job.CompletedAt = now;
             job.UpdatedAt = now;
             ClearLease(job);
@@ -440,7 +470,7 @@ namespace IFA.Infrastructure.Services
                 var legacy = await db.EducatorProjects.SingleAsync(
                     candidate => candidate.Id == project.LegacyEducatorProjectId.Value,
                     cancellationToken);
-                legacy.Status = state == AuthoringProjectState.AwaitingApproval ? "BlueprintReady" : "ReadyForReview";
+                legacy.Status = state switch { AuthoringProjectState.AwaitingApproval => "BlueprintReady", AuthoringProjectState.AwaitingSourceReview => "AwaitingResolution", _ => "ReadyForReview" };
                 legacy.UpdatedAt = now;
             }
             await db.SaveChangesAsync(cancellationToken);
@@ -498,14 +528,15 @@ namespace IFA.Infrastructure.Services
             job.UpdatedAt = now;
             ClearLease(job);
             var project = await db.AuthoringProjects.SingleAsync(candidate => candidate.Id == job.AuthoringProjectId, cancellationToken);
-            if (terminal && (job.Kind != "AnalyzeSources" || project.State == AuthoringProjectState.Analyzing))
+            if (terminal && (job.Kind switch { "AnalyzeSources" => project.State == AuthoringProjectState.Analyzing,
+                    StudioMaterials.OutlineJob => project.State == AuthoringProjectState.BuildingOutline, _ => true }))
             {
                 project.State = AuthoringProjectState.Failed;
                 project.FailureCode = job.ErrorCode;
                 project.FailureDetail = job.ErrorDetail;
                 project.UpdatedAt = now;
                 project.Version++;
-                if (job.Kind == "AnalyzeSources" && project.LegacyEducatorProjectId is Guid legacyId)
+                if (job.Kind is ("AnalyzeSources" or StudioMaterials.OutlineJob) && project.LegacyEducatorProjectId is Guid legacyId)
                 {
                     var legacy = await db.EducatorProjects.SingleOrDefaultAsync(item => item.Id == legacyId, cancellationToken);
                     if (legacy != null) { legacy.Status = "GenerationFailed"; legacy.UpdatedAt = now; }

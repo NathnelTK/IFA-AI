@@ -8,6 +8,8 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.Internal;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -129,6 +131,20 @@ public sealed class DatabaseMigratorTests
     }
 
     [Fact]
+    public async Task MigrateAsync_ProductionCannotOptIntoDemoData()
+    {
+        await using var connection = new SqliteConnection("Data Source=prod-no-demo;Mode=Memory;Cache=Shared");
+        await connection.OpenAsync();
+        await using var provider = CreateProvider(connection.ConnectionString, Environments.Production);
+        var logger = provider.GetRequiredService<ILoggerFactory>().CreateLogger("ProductionSeedGuard");
+        await DatabaseMigrator.MigrateAsync(provider, logger, seedDemoData: true);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        Assert.False(await db.Learners.AnyAsync());
+        Assert.False(await db.OrganizationSites.AnyAsync());
+    }
+
+    [Fact]
     public async Task MigrateAsync_SeedsEditableWetforgeSiteAndCourseWithoutRepublishingOnRerun()
     {
         await using var connection = new SqliteConnection("Data Source=wetforge-edits;Mode=Memory;Cache=Shared");
@@ -143,7 +159,7 @@ public sealed class DatabaseMigratorTests
         Assert.True(PasswordHasher.Verify(educator.PasswordHash, DemoAccounts.DefaultPassword));
         Assert.NotNull(educator.EmailVerifiedAt);
         Assert.Null(educator.DisabledAt);
-        var workspace = await db.EducatorWorkspaces.SingleAsync(workspace => workspace.Type == EducatorWorkspaceType.Organization);
+        var workspace = await db.EducatorWorkspaces.SingleAsync(workspace => workspace.Slug == "wetforge" && workspace.Type == EducatorWorkspaceType.Organization);
         Assert.Equal(("Wetforge", EducatorWorkspaceStatus.Verified), (workspace.Name, workspace.Status));
         var membership = await db.WorkspaceMemberships.SingleAsync(item => item.WorkspaceId == workspace.Id);
         Assert.Equal((educator.Id, WorkspaceMembershipRole.Owner), (membership.AccountId, membership.Role));
@@ -217,44 +233,101 @@ public sealed class DatabaseMigratorTests
         Assert.Equal(ModuleGenerationStatus.Generating, (await db.Modules.SingleAsync(item => item.Id == workInProgress.Id)).GenerationStatus);
         Assert.Equal(1, await db.CourseReleases.CountAsync(item => item.CourseId == course.Id));
         Assert.Equal(1, await db.CourseCohorts.CountAsync(item => item.CourseId == course.Id));
-        var keptSite = await db.OrganizationSites.SingleAsync();
+        var keptSite = await db.OrganizationSites.SingleAsync(item => item.WorkspaceId == workspace.Id);
         Assert.Equal(("renamed-by-owner", false), (keptSite.Slug, keptSite.IsPublished));
         Assert.Equal(pages[0].SchemaJson, (await db.OrganizationSitePages.SingleAsync(item => item.Id == pages[0].Id)).SchemaJson);
         Assert.Equal(4, await db.OrganizationSitePages.CountAsync(item => item.OrganizationSiteId == site.Id));
         Assert.False(await auth.CanManageWorkspaceAsync(educator.Id, workspace.Id));
     }
 
-    [Theory]
-    [InlineData("workspace")]
-    [InlineData("site")]
-    [InlineData("alias")]
-    public async Task MigrateAsync_SkipsWetforgeWhenAnotherOwnerReservedTheSlug(string collision)
+    [Fact]
+    public async Task MigrateAsync_SeedsSeparateWitforgReleaseAndPreservesEditsAndRevocation()
     {
-        await using var connection = new SqliteConnection($"Data Source=wetforge-{collision};Mode=Memory;Cache=Shared");
+        await using var connection = new SqliteConnection("Data Source=witforg-edit;Mode=Memory;Cache=Shared");
+        await connection.OpenAsync();
+        await using var provider = CreateProvider(connection.ConnectionString);
+        var logger = provider.GetRequiredService<ILoggerFactory>().CreateLogger("WitforgDemo");
+        await DatabaseMigrator.MigrateAsync(provider, logger, seedDemoData: true);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var org = await db.EducatorWorkspaces.SingleAsync(item => item.Slug == "witforg");
+        var site = await db.OrganizationSites.SingleAsync(item => item.WorkspaceId == org.Id);
+        Assert.Equal(("witforg", "witforg", "witforg", true), (org.Name, site.Name, site.Slug, site.IsPublished));
+        var pages = await db.OrganizationSitePages.Where(p => p.OrganizationSiteId == site.Id && p.IsVisible).OrderBy(p => p.NavigationOrder).ToListAsync();
+        Assert.Equal(new[] { "Home", "About", "Courses", "Instructors" }, pages.Select(p => p.Title));
+        Assert.All(pages, p =>
+        {
+            using var schema = JsonDocument.Parse(p.SchemaJson);
+            Assert.True(schema.RootElement.GetProperty("sections")[1].GetProperty("body").GetString()!.Length > 80);
+        });
+        Assert.Contains("instructorGrid", pages.Last().SchemaJson);
+        var course = await db.Courses.SingleAsync(c => c.WorkspaceId == org.Id);
+        Assert.Equal((Guid.Parse("e5cff8db-3d4c-44ab-8348-d109593f43a1"), "Introduction to Witforge", true, false), (course.Id, course.Title, course.IsPublished, course.IsPaid));
+        var release = await db.CourseReleases.SingleAsync(r => r.CourseId == course.Id);
+        Assert.Equal(release.Id, course.ActiveReleaseId);
+        Assert.Equal(3, await db.ReleaseModules.CountAsync(m => m.ReleaseId == release.Id));
+        Assert.True(await db.CourseCohorts.AnyAsync(c => c.ReleaseId == release.Id && c.Status == "Open"));
+        var member = await db.WorkspaceMemberships.SingleAsync(m => m.WorkspaceId == org.Id);
+        Assert.True(await db.CourseInstructorAssignments.AnyAsync(a => a.CourseId == course.Id && a.MembershipId == member.Id && a.IsActive));
+        member.State = WorkspaceMembershipState.Revoked;
+        site.Name = "My school";
+        site.Slug = org.Slug = "my-school";
+        site.IsPublished = false;
+        course.Title = "My revised course";
+        db.OrganizationSitePages.Remove(pages[1]);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await DatabaseMigrator.MigrateAsync(provider, logger, seedDemoData: true);
+
+        Assert.Equal(2, await db.OrganizationSites.CountAsync());
+        Assert.Equal("Wetforge", (await db.OrganizationSites.SingleAsync(s => s.Slug == "wetforge")).Name);
+        Assert.True(await db.Courses.AnyAsync(c => c.Title == "Getting Started with Wetforge" && c.Id != course.Id));
+        var kept = await db.OrganizationSites.SingleAsync(s => s.WorkspaceId == org.Id);
+        Assert.Equal(("My school", "my-school", false), (kept.Name, kept.Slug, kept.IsPublished));
+        Assert.False(await db.OrganizationSitePages.AnyAsync(p => p.Id == pages[1].Id));
+        Assert.Equal("My revised course", (await db.Courses.SingleAsync(c => c.WorkspaceId == org.Id)).Title);
+        Assert.Equal(release.Id, (await db.CourseReleases.SingleAsync(r => r.CourseId == course.Id)).Id);
+        Assert.Equal(WorkspaceMembershipState.Revoked, (await db.WorkspaceMemberships.SingleAsync(m => m.WorkspaceId == org.Id)).State);
+    }
+
+    [Theory]
+    [InlineData("wetforge", "workspace")]
+    [InlineData("wetforge", "site")]
+    [InlineData("wetforge", "alias")]
+    [InlineData("witforg", "workspace")]
+    [InlineData("witforg", "site")]
+    [InlineData("witforg", "alias")]
+    [InlineData("witforg", "course")]
+    public async Task MigrateAsync_SkipsOnlyTheDemoWhoseIdentityWasReserved(string slug, string collision)
+    {
+        await using var connection = new SqliteConnection($"Data Source={slug}-{collision};Mode=Memory;Cache=Shared");
         await connection.OpenAsync();
         await using var provider = CreateProvider(connection.ConnectionString);
         var logger = provider.GetRequiredService<ILoggerFactory>().CreateLogger("WetforgeDemo");
         await DatabaseMigrator.MigrateAsync(provider, logger);
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var workspace = new EducatorWorkspace { Type = EducatorWorkspaceType.Organization, Name = "Existing workspace", Slug = collision == "workspace" ? "wetforge" : "another-workspace" };
-        var site = new OrganizationSite { WorkspaceId = workspace.Id, Name = "Existing unpublished site", Slug = collision == "site" ? "wetforge" : "another-site" };
+        var workspace = new EducatorWorkspace { Type = EducatorWorkspaceType.Organization, Name = "Existing workspace", Slug = collision == "workspace" ? slug : "another-workspace" };
+        var site = new OrganizationSite { WorkspaceId = workspace.Id, Name = "Existing unpublished site", Slug = collision == "site" ? slug : "another-site" };
         db.EducatorWorkspaces.Add(workspace);
         db.OrganizationSites.Add(site);
-        if (collision == "alias") db.PublicSlugAliases.Add(new() { TargetType = "Organization", Slug = "wetforge", TargetId = site.Id });
+        if (collision == "alias") db.PublicSlugAliases.Add(new() { TargetType = "Organization", Slug = slug, TargetId = site.Id });
+        if (collision == "course") db.Courses.Add(new() { Id = Guid.Parse("e5cff8db-3d4c-44ab-8348-d109593f43a1"), WorkspaceId = workspace.Id, Title = "Existing course" });
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
 
         await DatabaseMigrator.MigrateAsync(provider, logger, seedDemoData: true);
 
-        var untouched = await db.OrganizationSites.SingleAsync();
+        var untouched = await db.OrganizationSites.SingleAsync(s => s.Id == site.Id);
         Assert.Equal((site.Id, site.Name, false), (untouched.Id, untouched.Name, untouched.IsPublished));
         Assert.False(await db.WorkspaceMemberships.AnyAsync(item => item.WorkspaceId == workspace.Id));
-        Assert.False(await db.OrganizationSitePages.AnyAsync());
-        Assert.False(await db.CourseReleases.AnyAsync());
+        Assert.False(await db.OrganizationSitePages.AnyAsync(p => p.OrganizationSiteId == site.Id));
+        Assert.Equal(1, await db.CourseReleases.CountAsync());
+        var otherSlug = slug == "witforg" ? "wetforge" : "witforg";
+        Assert.Equal(otherSlug, (await db.OrganizationSites.SingleAsync(s => s.Id != site.Id)).Slug);
     }
 
-    private static ServiceProvider CreateProvider(string connectionString)
+    private static ServiceProvider CreateProvider(string connectionString, string environment = "Development")
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -263,6 +336,7 @@ public sealed class DatabaseMigratorTests
             })
             .Build();
         var services = new ServiceCollection();
+        services.AddSingleton<IHostEnvironment>(new HostingEnvironment { EnvironmentName = environment });
         services.AddLogging();
         services.AddInfrastructure(connectionString, configuration);
         return services.BuildServiceProvider(validateScopes: true);

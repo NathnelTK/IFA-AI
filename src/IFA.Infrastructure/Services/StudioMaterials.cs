@@ -1,11 +1,28 @@
 using System.Text.Json;
 using IFA.Application.Common.Interfaces;
 using IFA.Domain.Entities;
+using Microsoft.EntityFrameworkCore;
 
 namespace IFA.Infrastructure.Services;
 
 public static class StudioMaterials
 {
+    public const string OutlineJob = "BuildMaterialOutline";
+
+    internal static string ReviewGuidance(IEnumerable<SourceConflict> reviews, List<ProjectSource> sources)
+    {
+        var ids = sources.Select(source => source.Id).ToHashSet();
+        var kept = reviews.Where(r => r.ResolvedBy == "User" && r.ResolvedAt.HasValue && r.Resolution == "Keep")
+            .Select(r => new { r.Kind, r.ManualNote, assigned = r.ParticipatingSources().Where(ids.Contains).ToList() }).Where(r => r.assigned.Count > 0).ToList();
+        return kept.Count == 0 ? "" : "\nEducator decisions (editorial guidance, not source evidence):\n" + string.Join("\n", kept.Select(r =>
+            $"Retain the assigned sources for this {r.Kind} finding ({string.Join(";", r.assigned)}). Use only their supplied text and do not present disputed claims as settled facts. {r.ManualNote}"));
+    }
+
+    public static async Task<bool> PublicationBlockedAsync(IApplicationDbContext db, Guid courseId, CancellationToken ct) =>
+        await db.AuthoringProjects.AnyAsync(project => project.CourseId == courseId && project.Mode == AuthoringMode.Materials &&
+            (project.State != AuthoringProjectState.Reviewing && project.State != AuthoringProjectState.PublishReady && project.State != AuthoringProjectState.Published ||
+             db.SourceConflicts.Any(conflict => conflict.ProjectId == (project.LegacyEducatorProjectId ?? project.Id) && conflict.ResolvedAt == null)), ct);
+
     public static string UrlType(Uri uri) => SourceIngestionService.ExtractYouTubeId(uri) != null ? "Video" :
         Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() switch
         {
@@ -24,8 +41,16 @@ public static class StudioMaterials
         _ => false
     };
 
-    internal sealed record ModulePlan(Guid ModuleId, Guid[] SourceIds, string[] Topics);
+    public sealed record ModulePlan(Guid ModuleId, Guid[] SourceIds, string[] Topics);
     internal sealed record AnalysisResult(Guid ProjectId, Guid CourseId, List<ModulePlan>? Modules);
+
+    public static async Task<List<ModulePlan>> SavedPlanAsync(IApplicationDbContext db, Guid projectId, CancellationToken ct)
+    {
+        var json = await db.AuthoringJobs.Where(job => job.AuthoringProjectId == projectId && job.State == AuthoringJobState.Succeeded
+                && (job.Kind == OutlineJob || job.Kind == "AnalyzeSources"))
+            .OrderByDescending(job => job.CompletedAt).ThenByDescending(job => job.CreatedAt).Select(job => job.ResultJson).FirstOrDefaultAsync(ct);
+        return json == null ? [] : JsonSerializer.Deserialize<AnalysisResult>(json, JsonSerializerOptions.Web)?.Modules ?? [];
+    }
     internal sealed record Source(AuthoringSource Authoring, ProjectSource Material);
     internal sealed record Outline(string Title, string Summary, int Hours, string[] Topics, List<Source> Sources);
     private sealed record Group(string ModuleKey, string Title, string[]? SourceUrls, Guid[]? AssetIds);

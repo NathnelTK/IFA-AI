@@ -16,6 +16,7 @@ namespace IFA.Infrastructure.Configuration
         public bool Social { get; set; }
         public bool Certificates { get; set; }
         public bool Offers { get; set; }
+        public bool Payments { get; set; }
         public bool RedesignedShells { get; set; }
     }
 }

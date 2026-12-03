@@ -13,15 +13,18 @@ namespace IFA.Infrastructure.Services
         private readonly AuthOptions _options;
         private readonly IHostEnvironment _environment;
         private readonly ApplicationDbContext _db;
+        private readonly FeatureOptions _features;
 
         public HostPolicyService(
             IOptions<AuthOptions> options,
             IHostEnvironment environment,
-            ApplicationDbContext db)
+            ApplicationDbContext db,
+            IOptions<FeatureOptions> features)
         {
             _options = options.Value;
             _environment = environment;
             _db = db;
+            _features = features.Value;
         }
 
         public async Task<bool> IsAllowedAsync(
@@ -30,12 +33,14 @@ namespace IFA.Infrastructure.Services
             CancellationToken cancellationToken = default)
         {
             if (IsAllowed(host, siteScope)) return true;
-            if (siteScope != AuthSiteScope.Public) return false;
+            if (siteScope != AuthSiteScope.Public || !_features.PublicPresence || !_features.CustomDomains) return false;
             var normalized = Normalize(host);
             return await _db.CustomDomains.AnyAsync(domain =>
                 domain.Host == normalized
                 && domain.Status == "Verified"
-                && domain.DisabledAt == null,
+                && domain.DisabledAt == null
+                && _db.EducatorWorkspaces.Any(workspace => workspace.Id == domain.WorkspaceId
+                    && workspace.Type == EducatorWorkspaceType.Organization && workspace.Status == EducatorWorkspaceStatus.Verified),
                 cancellationToken);
         }
 

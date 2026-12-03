@@ -16,11 +16,8 @@ remain optional and fail clearly when their credentials or services are unavaila
 |---|---|
 | **Web app** | https://ifa-ai-red.vercel.app |
 | **API** | https://ifa-api-8kgf.onrender.com/api/health |
-| **Demo learner** | `nathnel@ifa.local` / `ifa12345` |
 
-The one-shot migration command seeds demo accounts and catalog data in Development. In production,
-set `DEMO_DATA_ENABLED=true` before running the migration command to seed demo data and expose demo
-login; it is disabled by default.
+The demo accounts below are for a dedicated local Development database. Production does not seed or accept these accounts.
 
 > The API runs on Render's free tier and sleeps after ~15 minutes idle. The first request afterwards
 > takes about a minute to wake; the health endpoint above is the quickest way to warm it up.
@@ -84,7 +81,7 @@ does not claim that model-generated text is a verified citation merely because a
 ### Social learning
 - **Course sharing** with expiring links and backend-enforced visibility/enrollment rules
 - **Course marketplace** for discovering educator-published courses
-- **Paid-course handoff** via configured **Chapa** checkout and webhook verification; payment is never simulated
+- **Free enrollment** for early access. New paid sales and custom domains are deferred; existing payment records are not converted into free access.
 - **Activity stream** for peer activity
 - **Peer progress comparison** for skill benchmarking
 
@@ -170,11 +167,24 @@ theme-aware (light/dark) and reduced-motion aware.
 
 ### Local Wetforge Workshop
 
+For an early-access instance, enable the workspace, opaque session, unified authoring, public presence and immutable release switches on the API and worker **after** migrating. Run the long-lived worker for analysis, email delivery and generation. Configure [Google and educator onboarding](DEPLOYMENT.md#optional-google-sign-in-and-educator-setup) separately. Raw uploads require a private bucket and a working malware scanner; optional transcription additionally requires locally installed tools and a model. See [lesson video setup and limits](docs/lesson-video.md). Leave `Features__Payments`, `Features__Offers` and `Features__CustomDomains` off. The workshop below works without those optional integrations.
+
 Wetforge is a demo organization on Witforge, not a separate deployment. Use a **dedicated local PostgreSQL database** for both the API and migration connection. With `DOTNET_ENVIRONMENT=Development`, run `dotnet run --project src/IFA.Worker -- migrate` once. The same command can be run again without duplicating the organization, restoring removed content, or publishing over edits. If `wetforge` is already reserved by another organization, the seed skips it rather than taking ownership.
 
 For the local API, enable `Features__OpaqueSessions`, `Features__Workspaces`, `Features__UnifiedAuthoring`, `Features__PublicPresence` and `Features__ImmutableReleases` by setting each to `true`. Configure the local auth secrets from `.env.example`, use the same `BFF_INTERNAL_SECRET` in `client/.env`, and use development email delivery (`Email__DeliveryMode=Development`). Start the API and frontend as above. The workshop does not need an AI provider, uploads, payments, a custom domain, or a running background worker. Leave production settings unchanged.
 
 Visit [Wetforge](http://localhost:5173/org/wetforge) and choose **Courses** for [Getting Started with Wetforge](http://localhost:5173/courses/36d4e171-a085-4607-9a3d-c07f41eeb06c). At [Sign in](http://localhost:5173/login), use `ermiyas@ifa.local` / `ifa12345` and select **Wetforge** in the Studio workspace switcher to manage the course or open [Site](http://localhost:5173/studio/site). The educator's individual workspace remains separate. To enroll and save lesson progress instead of previewing as owner, sign in as `nathnel@ifa.local` / `ifa12345`.
+
+### Local witforg Orientation
+
+The same Development migration creates a **separate** organization named `witforg` and the free course **Introduction to Witforge**. It does not replace Wetforge or the educator's individual profile. The seed only runs in Development on a loopback PostgreSQL connection (or local SQLite tests). Set both migration and runtime targets explicitly to a dedicated local database; a `DEMO_DATA_ENABLED` setting alone is not permission to seed production or a remote host.
+
+- Public site: [Home](http://localhost:5173/org/witforg), [About](http://localhost:5173/org/witforg/about), [Courses](http://localhost:5173/org/witforg/courses), [Instructors](http://localhost:5173/org/witforg/instructors).
+- Course: [Introduction to Witforge](http://localhost:5173/courses/e5cff8db-3d4c-44ab-8348-d109593f43a1). The seeded course includes a published release and open enrollment.
+- Edit: sign in as the local demo educator above, select **witforg**, and open [Studio site](http://localhost:5173/studio/site). Select a page, edit its text or navigation title, save, and reload the corresponding public URL. The instructor directory uses visible profiles on active teaching memberships; [team invitations and roles](http://localhost:5173/studio/team) remain private to verified organization managers.
+- Solo educators use the same Studio route with their individual workspace selected. It edits **one** profile at `/e/{slug}`, not organization pages. Newly onboarded owners can prepare a private profile/site draft; verification is required to choose a public URL, publish, or invite a team.
+
+Rerunning the local migration leaves each installed organization's roles, pages (including removals), course edits, and publication choices alone. A workspace, site, historical slug alias, or course-ID collision skips only the affected demo. Keep `Features__CustomDomains=false` on API and worker for the MVP. Studio offers first-party URLs only. With that flag off, custom host resolution/registration, external-site verification/redirect, and custom-host sign-in are unavailable; stored records are retained.
 
 ## Environment Variables
 
@@ -213,8 +223,7 @@ CHAPA_WEBHOOK_SECRET=your_chapa_webhook_secret
 
 DB_INITIALIZATION_MODE=none
 
-# The migration command seeds demo data in Development. Production requires explicit opt-in.
-DEMO_DATA_ENABLED=false
+# Production migration does not seed demo accounts or content.
 
 # CORS — comma-separated frontend origins. Required; the API uses
 # AllowCredentials(), so a wildcard origin is not accepted.
@@ -281,8 +290,7 @@ prints the sanitized host/database and pending migration IDs before any mutation
 an existing schema; back it up, rehearse the additive migration, then run the one-shot owner.
 
 When a schema is stale, API routes return `503 database_migrations_pending` with the exact migration
-command instead of surfacing missing-column SQL errors. Production demo data and endpoints require
-`DEMO_DATA_ENABLED=true` when the migration command runs.
+command instead of surfacing missing-column SQL errors. The production migration never installs demo accounts.
 
 ## Project Structure
 

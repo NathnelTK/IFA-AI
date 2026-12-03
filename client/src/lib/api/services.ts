@@ -47,6 +47,7 @@ import type {
  */
 
 export const authApi = {
+	providers: () => api.get<{ googleOrigin: string | null }>('/api/auth/providers'),
 	register: (body: { name: string; email: string; password: string; accountType: 'Learner' | 'Educator' }) =>
 		api.post<RegistrationResult>('/api/auth/register', body),
 	login: (body: { email: string; password: string }) =>
@@ -84,6 +85,7 @@ export const ssoApi = {
 };
 
 export const workspacesApi = {
+	onboard: (type: 'Individual' | 'Organization', displayName: string) => api.post<{ workspaceId: string }>('/api/workspaces/applications/onboard', { type, displayName }),
 	myApplication: () => api.get<{
 		id: string;
 		status: string;
@@ -119,7 +121,7 @@ export const workspacesApi = {
 		evidenceJson: string;
 	}) => api.post<{ id: string; status: string; workspaceId: string; slug: string }>(
 		'/api/workspaces/applications/organization', body),
-	submitApplication: (id: string) => api.post<{ id: string; status: string }>(`/api/workspaces/applications/${id}/submit`),
+	submitApplication: (id: string, evidenceJson?: string) => api.post<{ id: string; status: string }>(`/api/workspaces/applications/${id}/submit`, evidenceJson ? { evidenceJson } : undefined),
 	acceptInvitation: (token: string) => api.post<{ workspaceId: string }>('/api/workspaces/invitations/accept', { token }),
 	previewInvitation: (token: string) => api.get<{ email: string; role: string; customMessage: string; expiresAt: string; workspaceName: string }>('/api/workspaces/invitations/preview', { token }),
 	members: (workspaceId: string) => api.get<{
@@ -145,11 +147,7 @@ export const siteManagementApi = {
 	saveOrganizationPage: (workspaceId: string, body: OrganizationPageDraft) =>
 		api.put(`/api/site-management/workspaces/${workspaceId}/organization-site/pages`, body),
 	publishOrganizationSite: (workspaceId: string) =>
-		api.post<void>(`/api/site-management/workspaces/${workspaceId}/organization-site/publish`),
-	addDomain: (workspaceId: string, host: string) =>
-		api.post<{ dns: { txtName: string; txtValue: string; cnameName: string; cnameValue: string } }>(`/api/site-management/workspaces/${workspaceId}/domains`, { host }),
-	addExternalWebsite: (workspaceId: string, url: string) =>
-		api.post(`/api/site-management/workspaces/${workspaceId}/external-websites`, { url })
+		api.post<void>(`/api/site-management/workspaces/${workspaceId}/organization-site/publish`)
 };
 
 export const analyticsApi = {
@@ -235,9 +233,14 @@ export const coursesApi = {
 	marketplace: (params?: { category?: string; search?: string }) =>
 		api.get<MarketplaceCourseDto[]>('/api/courses/marketplace', params),
 	publish: (id: string) => api.post<{ isPublic: boolean }>(`/api/courses/${id}/publish`),
-	share: (id: string) => api.post<{ shareCode: string }>(`/api/courses/${id}/share`),
-	previewJoin: (code: string) => api.get<CourseInvitePreviewDto>(`/api/courses/join/${encodeURIComponent(code)}`),
-	join: (code: string) => api.post<EnrollmentResultDto>(`/api/courses/join/${encodeURIComponent(code)}`),
+	share: (id: string, recipientEmail?: string) => api.post<{ shareCode: string | null; shareUrl: string | null; emailQueued: boolean; expiresAt: string }>(
+		`/api/courses/${id}/share`, recipientEmail === undefined ? undefined : { recipientEmail }),
+	previewJoin: (code: string, fragmentLink = false) => fragmentLink
+		? api.post<CourseInvitePreviewDto>('/api/courses/invitations/preview', { token: code })
+		: api.get<CourseInvitePreviewDto>(`/api/courses/join/${encodeURIComponent(code)}`),
+	join: (code: string, fragmentLink = false) => fragmentLink
+		? api.post<EnrollmentResultDto>('/api/courses/invitations/redeem', { token: code })
+		: api.post<EnrollmentResultDto>(`/api/courses/join/${encodeURIComponent(code)}`),
 	enroll: (id: string) => api.post<EnrollmentResultDto>(`/api/courses/${id}/enroll`),
 	peerComparison: (id: string) => api.get<PeerComparisonDto>(`/api/courses/${id}/peer-comparison`),
 	liveSessions: (id: string) => api.get<LiveSessionDto[]>(`/api/courses/${id}/live-sessions`),
@@ -531,6 +534,7 @@ export const educatorApi = {
 			maxQuizAttempts?: number;
 			courseAssistantEnabled?: boolean;
 			awardsCertificate?: boolean;
+			contentProtectionEnabled?: boolean;
 			prerequisites?: string;
 			instructorBio?: string;
 			instructorTitle?: string;
@@ -587,7 +591,17 @@ export const educatorApi = {
 		)
 };
 
+export type MaterialDecision = { conflictId: string; resolution: 'Keep' | 'Exclude'; excludeSourceId?: string; note?: string };
+export type MaterialSourceReview = {
+	existingOutline: boolean;
+	sources: Array<{ id: string; title: string; type: string; url: string; status: string; included: boolean; excerpt: string | null }>;
+	conflicts: Array<{ id: string; kind: string; explanation: string; sourceIds: string[]; suggestedResolutions: string[] }>;
+};
+
 export const studioCoursesApi = {
+	privateDrafts: () => api.get<Array<{ id: string; courseId: string; title: string; description: string }>>('/api/studio/courses/early-access'),
+	createPrivateDraft: (body: { title: string; description: string; clientRequestId: string }) => api.post<{ id: string; courseId: string }>('/api/studio/courses/early-access', body),
+	updatePrivateDraft: (id: string, body: { title: string; description: string }) => api.put(`/api/studio/courses/early-access/${id}`, body),
 	list: (workspaceId?: string | null) => api.get<Array<{
 		id: string;
 		workspaceId: string;
@@ -609,7 +623,9 @@ export const studioCoursesApi = {
 		jobs: Array<Record<string, unknown>>;
 	}>(`/api/studio/courses/${id}`),
 	status: (id: string) => api.get<{
-		id: string; courseId: string; title: string; state: string; failureDetail?: string; version: number;
+		id: string; courseId: string; title: string; mode: string; state: string; isPublished: boolean; failureDetail?: string; version: number;
+		sourceReview: MaterialSourceReview | null;
+		outline: Array<{ id: string; moduleNumber: number; title: string; summary: string; topics: string[]; resources: string[]; sourceCount: number | null }> | null;
 	}>(`/api/studio/courses/${id}/status`),
 	create: (body: {
 		mode: 'Manual' | 'Prompt' | 'Materials' | 'Template' | 'Voice';
@@ -644,6 +660,7 @@ export const studioCoursesApi = {
 	discovery: (message: string, history: Array<{ role: 'user' | 'assistant'; content: string }>) =>
 		api.post<{ reply: string }>('/api/studio/courses/discovery', { message, history }),
 	analyze: (id: string) => api.post<{ id: string; state: string; jobId: string }>(`/api/studio/courses/${id}/analyze`),
+	reviewMaterials: (id: string, version: number, decisions: MaterialDecision[]) => api.post<{ id: string; state: string; version: number }>(`/api/studio/courses/${id}/material-review`, { version, decisions }),
 	approve: (id: string) => api.post<{ id: string; state: string; jobId: string }>(`/api/studio/courses/${id}/approve`),
 	retry: (id: string) => api.post<{ id: string; state: string; jobId: string }>(`/api/studio/courses/${id}/retry`),
 	attachAssetSource: (id: string, assetId: string, module?: { moduleKey: string; title: string }) => {

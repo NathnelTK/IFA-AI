@@ -65,6 +65,7 @@ namespace IFA.API.Controllers
         [EnableRateLimiting("payments")]
         public async Task<IActionResult> Initialize([FromBody] InitializePaymentRequest request, CancellationToken ct)
         {
+            if (!_features.Payments) return NotFound();
             var learnerId = await GetCurrentLearnerIdAsync(_context);
 
             if (!_chapa.IsConfigured)

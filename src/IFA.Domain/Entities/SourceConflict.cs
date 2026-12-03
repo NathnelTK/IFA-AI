@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 
 namespace IFA.Domain.Entities
 {
@@ -17,13 +18,23 @@ namespace IFA.Domain.Entities
         public string Explanation { get; set; } = string.Empty;
         /// <summary>JSON list of AI-proposed resolution options.</summary>
         public string? SuggestedResolutions { get; set; }
-        /// <summary>Keep | Remove | Merge | ManualNote</summary>
+        /// <summary>Studio: Keep or Exclude. Older projects may also have Remove, Merge or ManualNote.</summary>
         public string? Resolution { get; set; }
         public string? ManualNote { get; set; }
         /// <summary>Null until the educator resolves it. Ai | User</summary>
         public string? ResolvedBy { get; set; }
         public DateTime? ResolvedAt { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+        public Guid[] ParticipatingSources() => SourceIds.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(id => Guid.TryParse(id, out var parsed) ? parsed : Guid.Empty).Distinct().ToArray();
+
+        public List<string> Suggestions()
+        {
+            if (string.IsNullOrWhiteSpace(SuggestedResolutions)) return [];
+            try { return JsonSerializer.Deserialize<List<string>>(SuggestedResolutions) ?? []; }
+            catch (JsonException) { return []; }
+        }
 
         // Navigation properties
         public EducatorProject? Project { get; set; }

@@ -48,6 +48,7 @@ namespace IFA.Application.Common.Interfaces
     /// </summary>
     public interface IBlueprintService
     {
+        Task<CourseBlueprintDocument> ProposeAsync(EducatorProject project, CancellationToken ct = default);
         /// <exception cref="InvalidOperationException">The LLM could not produce a parseable blueprint.</exception>
         Task<CourseBlueprint> GenerateAsync(EducatorProject project, CancellationToken ct = default);
     }

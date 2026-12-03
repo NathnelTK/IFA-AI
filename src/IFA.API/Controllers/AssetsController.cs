@@ -107,6 +107,7 @@ namespace IFA.API.Controllers
             var accountId = await GetCurrentLearnerIdAsync(_db);
             if (!Policies.TryGetValue(request.Purpose, out var policy)
                 || request.SizeBytes > Math.Min(policy.MaxBytes, _storageOptions.MaxUploadBytes)
+                || (request.ContentType.Trim().Equals("text/vtt", StringComparison.OrdinalIgnoreCase) && request.SizeBytes > LocalVideoTranscriber.MaxCaptionBytes)
                 || !policy.Types.Contains(request.ContentType.Trim().ToLowerInvariant(), StringComparer.OrdinalIgnoreCase))
             {
                 return BadRequest(new { code = "asset_policy_rejected", message = "This file type or size is not allowed for the selected purpose." });
@@ -149,7 +150,7 @@ namespace IFA.API.Controllers
                 Id = assetId,
                 WorkspaceId = workspaceId,
                 OwnerAccountId = accountId,
-                Purpose = request.Purpose,
+                Purpose = request.Purpose.Equals("CourseMaterial", StringComparison.OrdinalIgnoreCase) ? "CourseMaterial" : request.Purpose,
                 OriginalFileName = safeFileName,
                 ContentType = request.ContentType.Trim().ToLowerInvariant(),
                 SizeBytes = request.SizeBytes,
@@ -296,6 +297,8 @@ namespace IFA.API.Controllers
             if (upload == null) return NoContent();
             var asset = await _db.Assets.SingleAsync(candidate => candidate.Id == upload.AssetId, cancellationToken);
             if (asset.OwnerAccountId != accountId) return Forbid();
+            if (upload.State == "Completed" && asset.Purpose == "CourseMaterial" && asset.ContentType is ("video/mp4" or "video/webm" or "text/vtt"))
+                return Conflict(new { message = "A completed media upload cannot be aborted. Change the lesson attachment instead." });
             if (upload.State == "Pending" && !string.IsNullOrWhiteSpace(upload.MultipartUploadId))
             {
                 await _storage.AbortMultipartUploadAsync(asset.QuarantineStorageKey, upload.MultipartUploadId, cancellationToken);
@@ -356,6 +359,12 @@ namespace IFA.API.Controllers
             }
 
             var referencePurpose = asset.Purpose == "CourseCover" ? "Cover" : $"Material:{asset.Id}";
+            if (asset.Purpose == "CourseMaterial")
+            {
+                if (course.IsPublished) return Conflict(new { message = "Unpublish the course before attaching materials." });
+                if (asset.OwnerAccountId != accountId && !await _authorization.CanManageWorkspaceAsync(accountId, asset.WorkspaceId, cancellationToken)
+                    && !await _db.AssetReferences.AnyAsync(r => r.AssetId == id && r.EntityType == nameof(Course) && r.EntityId == courseId && r.Purpose == referencePurpose, cancellationToken)) return Forbid();
+            }
             if (asset.Purpose == "CourseCover")
             {
                 var prior = await _db.AssetReferences.SingleOrDefaultAsync(reference =>
@@ -399,18 +408,19 @@ namespace IFA.API.Controllers
             {
                 return NotFound();
             }
-            var allowed = asset.OwnerAccountId == accountId
-                || await _authorization.CanManageWorkspaceAsync(accountId, asset.WorkspaceId, cancellationToken);
-            if (!allowed)
+            var material = asset.Purpose.Equals("CourseMaterial", StringComparison.OrdinalIgnoreCase);
+            var allowed = (!material && asset.OwnerAccountId == accountId) || await _authorization.CanManageWorkspaceAsync(accountId, asset.WorkspaceId, cancellationToken);
+            if (!allowed && material)
+                allowed = await CanReadSavedMaterialAsync(asset, null, accountId, cancellationToken);
+            else if (!allowed)
             {
-                var courseIds = await _db.AssetReferences
-                    .Where(reference => reference.AssetId == asset.Id && reference.EntityType == "Course")
-                    .Select(reference => reference.EntityId)
-                    .ToListAsync(cancellationToken);
-                foreach (var courseId in courseIds)
+                var cover = asset.Purpose.Equals("CourseCover", StringComparison.OrdinalIgnoreCase);
+                var courses = cover ? _db.Courses.Where(c => c.WorkspaceId == asset.WorkspaceId && c.CoverAssetId == id).Select(c => c.Id)
+                    : _db.AssetReferences.Where(r => r.AssetId == id && r.EntityType == nameof(Course)).Select(r => r.EntityId);
+                foreach (var courseId in await courses.Distinct().ToListAsync(cancellationToken))
                 {
-                    var access = await CourseAccess.GetAsync(_db, courseId, accountId, cancellationToken);
-                    if (access?.HasContentAccess == true)
+                    if (await _authorization.CanManageCourseAsync(accountId, courseId, cancellationToken)
+                        || (cover && (await CourseAccess.GetAsync(_db, courseId, accountId, cancellationToken)).HasContentAccess))
                     {
                         allowed = true;
                         break;

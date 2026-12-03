@@ -1,11 +1,12 @@
 <script lang="ts">
   import { ApiError, apiErrorMessage, siteManagementApi } from '$lib/api';
   import SitePresenceEditor from '$lib/components/studio/SitePresenceEditor.svelte';
-  import { managedPresenceKind } from '$lib/publicPresence';
+  import { canEditPrivatePresence, managedPresenceKind } from '$lib/publicPresence';
   import { session } from '$lib/stores/sessionStore';
 
   $: workspace = $session.workspaces?.find((item) => item.id === $session.activeWorkspaceId);
-  $: kind = managedPresenceKind(workspace);
+  $: draftOnly = canEditPrivatePresence(workspace, $session.earlyAccessWorkspaceId);
+  $: kind = managedPresenceKind(workspace) ?? (draftOnly ? workspace?.type : null);
   $: editorId = workspace && kind && $session.studioFeatures.publicPresence ? workspace.id : null;
   $: presence = editorId ? siteManagementApi.presence(editorId) : null;
   $: title = kind === 'Individual' ? 'Public educator profile' : kind === 'Organization' ? 'Organization site' : 'Public presence';
@@ -23,7 +24,7 @@
         <p role="status" class="mt-6">Loading public presence...</p>
       {:then result}
         {#if (kind === 'Individual' && result.kind === 'Educator') || (kind === 'Organization' && result.kind === 'Organization')}
-          <SitePresenceEditor {workspace} presence={result} />
+          <SitePresenceEditor {workspace} presence={result} {draftOnly} />
         {:else}
           <p role="alert" class="mt-6">This editor is unavailable for the selected workspace.</p>
         {/if}

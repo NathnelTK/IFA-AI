@@ -1174,6 +1174,11 @@ namespace IFA.Infrastructure.Data.Migrations
                         .HasMaxLength(2000)
                         .HasColumnType("character varying(2000)");
 
+                    b.Property<bool>("ContentProtectionEnabled")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
                     b.Property<bool>("CourseAssistantEnabled")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("boolean")
@@ -2626,6 +2631,15 @@ namespace IFA.Infrastructure.Data.Migrations
                     b.Property<DateTime?>("DisabledAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<Guid?>("EarlyAccessWorkspaceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("EducatorOnboardingPending")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
                     b.Property<string>("Email")
                         .IsRequired()
                         .HasMaxLength(256)
@@ -2633,6 +2647,10 @@ namespace IFA.Infrastructure.Data.Migrations
 
                     b.Property<DateTime?>("EmailVerifiedAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GoogleSubject")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)");
 
                     b.Property<string>("Name")
                         .IsRequired()
@@ -2670,7 +2688,12 @@ namespace IFA.Infrastructure.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("EarlyAccessWorkspaceId");
+
                     b.HasIndex("Email")
+                        .IsUnique();
+
+                    b.HasIndex("GoogleSubject")
                         .IsUnique();
 
                     b.ToTable("Learners", (string)null);
@@ -5617,6 +5640,14 @@ namespace IFA.Infrastructure.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Project");
+                });
+
+            modelBuilder.Entity("IFA.Domain.Entities.Learner", b =>
+                {
+                    b.HasOne("IFA.Domain.Entities.EducatorWorkspace", null)
+                        .WithMany()
+                        .HasForeignKey("EarlyAccessWorkspaceId")
+                        .OnDelete(DeleteBehavior.SetNull);
                 });
 
             modelBuilder.Entity("IFA.Domain.Entities.LearnerProfile", b =>

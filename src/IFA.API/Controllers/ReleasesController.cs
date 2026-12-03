@@ -228,6 +228,7 @@ namespace IFA.API.Controllers
                 release.PublishedAt,
                 courseAssistantEnabled,
                 awardsCertificate,
+                contentProtectionEnabled = CourseReleaseService.ReadContentProtection(snapshot.RootElement),
                 appearance,
                 enrollmentId = enrollment?.Id,
                 progressPercentage = enrollment?.ProgressPercentage ?? 0,

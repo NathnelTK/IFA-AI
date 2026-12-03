@@ -53,7 +53,7 @@
       await goto(`/login?redirect=${encodeURIComponent(`/courses/${course.id}`)}`);
       return;
     }
-    if (course.isOwner || $session.role === 'Educator') {
+    if (course.isOwner || $session.role === 'Educator' || course.enrollmentStatus === 'Active') {
       await goto(`/courses/${course.id}${course.isOwner ? '?preview=1' : ''}`);
       return;
     }
@@ -62,17 +62,7 @@
     error = ''; notice = '';
     try {
       const result = await coursesApi.enroll(course.id);
-      if (result.paymentRequired) {
-        // Server insists on payment even if the flag was missing client-side.
-        const payment = await paymentsApi.initialize(course.id, `${window.location.origin}/marketplace`);
-        if (payment.enrollmentStatus === 'PendingApproval') {
-          notice = payment.message || 'Payment is confirmed and educator approval is pending.';
-          return;
-        }
-        if (!payment.checkoutUrl) throw new Error('The payment provider did not return a checkout URL.');
-        window.location.href = payment.checkoutUrl;
-        return;
-      }
+      if (result.paymentRequired) throw new Error('Enrollment for paid courses is paused during early access.');
       if (result.status === 'PendingApproval') {
         publicCourses = publicCourses.map((item) => item.id === course.id ? { ...item, enrollmentStatus: result.status } : item);
         notice = `Enrollment requested for "${course.title}". Access begins after educator approval.`;
@@ -269,8 +259,8 @@
         <PublicCourseCard
           course={course}
           onEnroll={() => handleEnroll(course)}
-          busy={enrollingId !== null}
-          enrollmentLabel={course.isOwner ? 'Preview Your Course' : $session.role === 'Educator' ? 'View Course' : course.enrollmentStatus === 'Rejected' ? 'Request Rejected' : course.enrollmentStatus === 'PendingApproval' ? 'Awaiting Approval' : course.enrollmentStatus === 'PendingPayment' ? 'Continue Checkout' : course.enrollmentStatus === 'Active' ? 'Continue Learning' : course.enrollmentMode === 'ApprovalRequired' ? 'Request Enrollment' : ''}
+          busy={enrollingId !== null || (!!course.isPaid && !course.isOwner && $session.role !== 'Educator' && course.enrollmentStatus !== 'Active')}
+          enrollmentLabel={course.isOwner ? 'Preview Your Course' : $session.role === 'Educator' ? 'View Course' : course.enrollmentStatus === 'Rejected' ? 'Request Rejected' : course.enrollmentStatus === 'PendingApproval' ? 'Awaiting Approval' : course.enrollmentStatus === 'Active' ? 'Continue Learning' : course.isPaid ? 'Enrollment paused' : course.enrollmentMode === 'ApprovalRequired' ? 'Request Enrollment' : ''}
         />
       {/each}
     </div>

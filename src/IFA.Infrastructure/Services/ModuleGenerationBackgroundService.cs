@@ -341,36 +341,39 @@ namespace IFA.Infrastructure.Services
                 throw new InvalidOperationException("This module already has content; automatic append was refused.");
             }
 
-            module.GenerationStatus = ModuleGenerationStatus.Generating;
-            await db.SaveChangesAsync(cancellationToken);
-
-            var analysis = await (from draft in db.AuthoringProjects join analyzed in db.AuthoringJobs on draft.Id equals analyzed.AuthoringProjectId
-                                  where draft.CourseId == course.Id && draft.Mode == AuthoringMode.Materials && analyzed.Kind == "AnalyzeSources"
-                                      && analyzed.State == AuthoringJobState.Succeeded
-                                  orderby analyzed.CompletedAt descending
-                                  select new { draft.Id, draft.WorkspaceId, analyzed.ResultJson }).FirstOrDefaultAsync(cancellationToken);
-            if (analysis != null && JsonSerializer.Deserialize<StudioMaterials.AnalysisResult>(analysis.ResultJson, JsonSerializerOptions.Web)?.Modules?
-                    .SingleOrDefault(item => item.ModuleId == module.Id) is { } plan)
+            var draft = await db.AuthoringProjects.AsNoTracking().SingleOrDefaultAsync(p => p.CourseId == course.Id && p.Mode == AuthoringMode.Materials, cancellationToken);
+            if (draft != null)
             {
+                if (draft.State != AuthoringProjectState.Generating || !job.AuthoringJobId.HasValue ||
+                    !await db.AuthoringJobs.AnyAsync(parent => parent.Id == job.AuthoringJobId && parent.AuthoringProjectId == draft.Id && parent.Kind == "GenerateModules" && parent.State == AuthoringJobState.Waiting, cancellationToken))
+                    throw new InvalidOperationException("Material lesson generation requires an educator-approved outline.");
+                var reviews = await db.SourceConflicts.AsNoTracking().Where(c => c.ProjectId == project.Id).ToListAsync(cancellationToken);
+                if (reviews.Any(c => c.ResolvedAt == null)) throw new InvalidOperationException("Every source finding must be reviewed before generating lessons.");
+                var plan = (await StudioMaterials.SavedPlanAsync(db, draft.Id, cancellationToken)).SingleOrDefault(item => item.ModuleId == module.Id)
+                    ?? throw new InvalidOperationException("This module has no assigned material plan. No additional research was used.");
                 var selected = plan.SourceIds.Select(id => project.Sources.SingleOrDefault(source => source.Id == id)
                     ?? throw new InvalidOperationException("An assigned material no longer exists.")).ToList();
-                var uploads = db.AuthoringSources.Where(source => source.AuthoringProjectId == analysis.Id && source.AssetId.HasValue
+                var uploads = db.AuthoringSources.Where(source => source.AuthoringProjectId == draft.Id && source.AssetId.HasValue
                         && source.LegacyProjectSourceId.HasValue && plan.SourceIds.Contains(source.LegacyProjectSourceId.Value))
                     .Select(source => source.AssetId!.Value);
                 if (await db.Assets.AnyAsync(asset => uploads.Contains(asset.Id) && (asset.Status != AssetStatus.Clean || asset.Purpose != "CourseMaterial"
-                        || asset.WorkspaceId != analysis.WorkspaceId || asset.CleanStorageKey == null), cancellationToken))
+                        || asset.WorkspaceId != draft.WorkspaceId || asset.CleanStorageKey == null), cancellationToken))
                     throw new InvalidOperationException("An assigned upload is no longer a clean course material.");
                 var accepted = SourceAnalysisService.GetAcceptedSources(selected);
                 var resources = selected.Where(source => source.Included || source.Status == "ReferenceOnly")
                     .Select(source => StudioMaterials.ResourceLesson(source, module.Id, 0, UtcNow())).ToList();
+                module.GenerationStatus = ModuleGenerationStatus.Generating;
+                await db.SaveChangesAsync(cancellationToken);
                 return new PreparedJob(project.Id, module.Id, new JitModuleGenerationRequest
                 {
                     CourseTitle = course.Title, ModuleNumber = module.ModuleNumber, ModuleTitle = module.Title, TargetGoal = module.Summary,
                     KeyTopics = plan.Topics.Length == 0 ? [module.Title] : plan.Topics.ToList(),
-                    ResearchContext = SourceAnalysisService.BuildDigest(accepted)
+                    ResearchContext = SourceAnalysisService.BuildDigest(accepted) + StudioMaterials.ReviewGuidance(reviews, accepted)
                 }, resources);
             }
 
+            module.GenerationStatus = ModuleGenerationStatus.Generating;
+            await db.SaveChangesAsync(cancellationToken);
             var researchService = services.GetRequiredService<IResearchService>();
             var adaptiveEngine = services.GetRequiredService<IAdaptiveEngine>();
             var research = await researchService.GetResearchForCourseAsync(course.Id, cancellationToken);

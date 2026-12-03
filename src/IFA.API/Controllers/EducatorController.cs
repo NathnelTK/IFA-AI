@@ -137,6 +137,9 @@ namespace IFA.API.Controllers
             if (error != null) return (null, error);
             if (course!.IsPublished)
                 return (null, Conflict(new { message = "Unpublish this course before changing its content or settings. Learners cannot see draft edits." }));
+            if (await _context.AuthoringProjects.AnyAsync(p => p.CourseId == courseId && p.Mode == AuthoringMode.Materials &&
+                (p.State == AuthoringProjectState.Analyzing || p.State == AuthoringProjectState.AwaitingSourceReview || p.State == AuthoringProjectState.BuildingOutline), ct))
+                return (null, Conflict(new { message = "Finish material review and build the outline before editing the curriculum." }));
             if (course.Modules.Any(m => m.GenerationStatus == ModuleGenerationStatus.Generating))
                 return (null, Conflict(new { message = "A module is still being generated. Wait for it to finish before editing the course." }));
             if (await _context.GenerationJobs.AnyAsync(j => j.CourseId == courseId && (j.Status == "Pending" || j.Status == "Queued" || j.Status == "Running"), ct))
@@ -148,7 +151,7 @@ namespace IFA.API.Controllers
             (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) && string.IsNullOrEmpty(uri.UserInfo);
         private static bool IsSafeMediaUrl(string? value) => string.IsNullOrWhiteSpace(value)
             || IsWebUrl(value)
-            || Regex.IsMatch(value, "^/api/assets/[0-9a-fA-F-]{36}/download$");
+            || LocalVideoTranscriber.TryMediaUrl(value, out _, out _);
 
         private static double ContrastRatio(string first, string second)
         {
@@ -594,7 +597,7 @@ namespace IFA.API.Controllers
                     Description = string.IsNullOrWhiteSpace(result.Summary) ? null : result.Summary[..Math.Min(result.Summary.Length, 2000)],
                     Status = "Pending",
                     AddedBy = "Ai",
-                    Included = true
+                    Included = false
                 };
                 _context.Add(source);
                 suggestions.Add(source);
@@ -1008,6 +1011,7 @@ namespace IFA.API.Controllers
             [StringLength(2000)] public string? CaptionUrl { get; set; }
             [StringLength(100000)] public string? TranscriptText { get; set; }
             [StringLength(16)] public string? TranscriptLanguage { get; set; }
+            public ExpectedLessonMedia? ExpectedMedia { get; set; }
         }
 
         public class UpdateModuleRequest
@@ -1064,6 +1068,12 @@ namespace IFA.API.Controllers
                     foreach (var dto in request.Lessons.OrderBy(l => l.Order))
                     {
                         var lesson = dto.Id.HasValue ? module.Lessons.First(l => l.Id == dto.Id.Value) : null;
+                        if (lesson != null && dto.ExpectedMedia != null)
+                        {
+                            // The ordering write above has locked the row. Compare against current DB values, not the earlier tracked graph.
+                            var current = await _context.Lessons.AsNoTracking().SingleAsync(l => l.Id == lesson.Id, ct);
+                            if (!dto.ExpectedMedia.Matches(current)) throw new CourseAccessException(409, "Another editor changed this lesson's media. Reload and review the saved text and captions before replacing them.");
+                        }
                         if (lesson == null)
                         {
                             lesson = new Lesson { ModuleId = module.Id };
@@ -1073,9 +1083,13 @@ namespace IFA.API.Controllers
                         lesson.Title = dto.Title.Trim();
                         lesson.ContentMarkdown = dto.Content ?? string.Empty;
                         if (dto.ReadingTimeMinutes.HasValue) lesson.ReadingTimeMinutes = dto.ReadingTimeMinutes.Value;
-                        if (dto.YouTubeVideoId != null) lesson.YouTubeVideoId = string.IsNullOrWhiteSpace(dto.YouTubeVideoId) ? null : dto.YouTubeVideoId;
-                        if (dto.VideoUrl != null) lesson.VideoUrl = string.IsNullOrWhiteSpace(dto.VideoUrl) ? null : dto.VideoUrl.Trim();
-                        if (dto.CaptionUrl != null) lesson.CaptionUrl = string.IsNullOrWhiteSpace(dto.CaptionUrl) ? null : dto.CaptionUrl.Trim();
+                        if (dto.YouTubeVideoId != null && dto.YouTubeVideoId != (lesson.YouTubeVideoId ?? ""))
+                        {
+                            lesson.YouTubeVideoId = string.IsNullOrWhiteSpace(dto.YouTubeVideoId) ? null : dto.YouTubeVideoId;
+                            lesson.YouTubeVideoTitle = null;
+                        }
+                        if (dto.VideoUrl != null || dto.CaptionUrl != null)
+                            await SaveLessonMediaAsync(course, lesson, dto.VideoUrl, dto.CaptionUrl, ct);
                         if (dto.TranscriptText != null) lesson.TranscriptText = dto.TranscriptText.Trim();
                         if (dto.TranscriptLanguage != null) lesson.TranscriptLanguage = string.IsNullOrWhiteSpace(dto.TranscriptLanguage) ? "en" : dto.TranscriptLanguage.Trim().ToLowerInvariant();
                         ordered.Add(lesson);
@@ -1216,11 +1230,13 @@ namespace IFA.API.Controllers
             var ownedCourse = course!;
 
             var errors = CoursePublication.Validate(ownedCourse);
+            if (await StudioMaterials.PublicationBlockedAsync(_context, courseId, ct)) errors.Add("Finish material review and generation before publishing.");
             if (await _context.GenerationJobs.AnyAsync(j => j.CourseId == courseId && (j.Status == "Pending" || j.Status == "Queued" || j.Status == "Running"), ct))
                 errors.Add("Wait for content generation to finish.");
             if (errors.Count > 0) return BadRequest(new { message = "This draft is not ready to publish.", errors });
             if (request.IsPaid)
             {
+                if (!_features.Payments) return Conflict(new { message = "Paid publishing is not available in early access." });
                 var chapa = HttpContext.RequestServices.GetRequiredService<IChapaPaymentService>();
                 if (!chapa.IsConfigured)
                     return Conflict(new { message = "Payments are not configured. Publish a free course or configure Chapa separately." });
@@ -1941,6 +1957,7 @@ namespace IFA.API.Controllers
             public int? MaxQuizAttempts { get; set; }
             public bool? CourseAssistantEnabled { get; set; }
             public bool? AwardsCertificate { get; set; }
+            public bool? ContentProtectionEnabled { get; set; }
             [StringLength(2000)]
             public string? Prerequisites { get; set; }
             [StringLength(4000)]
@@ -2014,6 +2031,7 @@ namespace IFA.API.Controllers
             if (dto.MaxQuizAttempts.HasValue && dto.MaxQuizAttempts > 0) course!.MaxQuizAttempts = dto.MaxQuizAttempts.Value;
             if (dto.CourseAssistantEnabled.HasValue) course!.CourseAssistantEnabled = dto.CourseAssistantEnabled.Value;
             if (dto.AwardsCertificate.HasValue) course!.AwardsCertificate = dto.AwardsCertificate.Value;
+            if (dto.ContentProtectionEnabled.HasValue) course.ContentProtectionEnabled = dto.ContentProtectionEnabled.Value;
             if (dto.Prerequisites != null) course!.Prerequisites = dto.Prerequisites.Trim();
             if (dto.InstructorBio != null) course!.InstructorBio = dto.InstructorBio.Trim();
             if (dto.InstructorTitle != null) course!.InstructorTitle = dto.InstructorTitle.Trim();

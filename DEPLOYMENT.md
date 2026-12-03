@@ -39,6 +39,26 @@ IFA (Intelligent Future Academy) is an AI-powered adaptive learning companion bu
 
 ## Environment Configuration
 
+### Optional Google Sign-In and Educator Setup
+
+Google is disabled by default. Email/password works independently. Apply the consolidated migration with the normal release migrator before enabling the new paths.
+
+- Create a Google OAuth **Web application** client. Register the exact first-party app callback, e.g. `https://app.witforge.com/auth/google/callback`. The API also accepts `http://localhost:5173/auth/google/callback` in Development, not HTTP in production. No wildcards, custom organization domains, or user-supplied redirects.
+- On the **API only**, set `Auth__Google__ClientId`, `Auth__Google__ClientSecret`, and `Auth__Google__RedirectUri`. Set `Features__OpaqueSessions=true`, configure the API app-host allowlist (`Auth__AppHosts__0`), and use the same first-party origin on the BFF. Allow outbound HTTPS to Google's OIDC discovery, signing keys and token endpoints. Do not put the Google secret in a `PUBLIC_` variable or a frontend bundle.
+- Use the existing BFF configuration: `API_INTERNAL_URL` points to the trusted API; API and BFF share a strong `BFF_INTERNAL_SECRET`. Use TLS or an authenticated private transport, set the SvelteKit deployment origin correctly, and do not log callback query strings, exchange bodies, cookies or credentials at the proxy. Configure `AUTH_CONTEXT_PEPPER`, a persistent 32-byte base64 `AUTH_DATA_PROTECTION_KEY`, and the existing verification mail worker/transport for opaque sessions.
+- Only the backend redeems the authorization code, validates the signed Google ID token (issuer, audience, lifetime, nonce, subject and verified email), and issues a normal host-scoped Witforge session. A ten-minute encrypted HttpOnly transaction cookie binds the state and S256 PKCE verifier to the initiating browser. Google tokens are not stored or returned. Matching email never links existing credentials, and Google-only accounts do not acquire a password through recovery. Accounts with MFA still complete Witforge MFA. Google accounts using a non-hosted third-party email must verify it through Witforge mail before sign-in.
+- New educator signups get first-run setup when `Features__Workspaces=true` and `Features__UnifiedAuthoring=true`. `Features__PublicPresence=true` also enables the optional draft profile/site editor. Selecting an organization creates a **new, unverified** workspace; it does not join an existing organization. Skipping profile setup allows private manual course drafts only. Full editing, publishing and team authority still require the existing review or owner-invitation process. Existing accounts are not re-onboarded.
+
+For a closed pilot, **only after the administrator has actually reviewed the educator and their proposed new workspace**, the API accepts an optional, default-empty advance-approval list. This is a real verification decision, not a mailing list: a matched account receives the normal Educator role and Owner membership of that new workspace, including its publishing permissions. It never receives platform admin rights or control of an existing organization. Leave the list empty for draft-only access.
+
+| API-only setting | Meaning |
+| --- | --- |
+| `Auth__PreapprovedEducators__0__Email` | One exact, independently verified mailbox. No domains, wildcards, aliases or client assertions. |
+| `Auth__PreapprovedEducators__0__WorkspaceType` | `Individual` (default) or `Organization`. |
+| `Auth__PreapprovedEducators__0__OrganizationName` | For Organization, the exact pre-reviewed **new** organization name. An omitted name at onboarding uses this value; an existing organization name or different submitted name does not match. |
+
+Use subsequent numeric indices for additional decisions. Approval is redeemed only during first setup of an eligible new account with an active host-scoped session. The decision is recorded in audit history and cannot be replayed. Other sessions must sign in again after the role change. Remove unused entries promptly; removing a redeemed entry is not revocation: use normal administrative role/workspace controls. Nonmatches keep private drafts and the normal review path.
+
 ### 1. Environment Variables
 
 Copy `.env.example` to `.env` and configure:

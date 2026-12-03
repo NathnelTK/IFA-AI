@@ -74,8 +74,8 @@
       id: 'organizations',
       eyebrow: 'For organizations',
       title: 'A learning presence that feels like yours.',
-      body: 'Give instructors a shared workspace, publish a bounded microsite, connect a verified domain and keep enrollment inside the secure Witforge experience.',
-      items: ['Organization workspaces', 'Eight purposeful site pages', 'Verified custom domains', 'Public course discovery'],
+      body: 'Give instructors a shared workspace and publish a Witforge site where learners can meet the team, browse courses, and enroll.',
+      items: ['Organization workspaces', 'Editable site pages', 'Instructor directory', 'Public course discovery'],
       color: 'cobalt'
     }
   ];
@@ -83,7 +83,7 @@
   const expectations = [
     { icon: ShieldCheck, title: 'Deliberate access', body: 'Workspace roles, scoped sessions and exact-host policies protect authoring and learner data.' },
     { icon: Layers3, title: 'Durable operations', body: 'Long-running work is leased, retried and visible instead of disappearing inside an API request.' },
-    { icon: BadgeCheck, title: 'Stable learning history', body: 'Releases, payments, progress and certificates preserve the context in which they were created.' }
+    { icon: BadgeCheck, title: 'Stable learning history', body: 'Learners keep their progress against the course release they enrolled in.' }
   ];
 
   onMount(() => {
@@ -383,7 +383,7 @@
     </div>
     <div class="trust-rail" use:reveal>
       <p>What you will not find here</p>
-      <div><span>Surprise publishing</span><span>Fabricated progress</span><span>Mutable learner history</span><span>Hidden payment state</span></div>
+      <div><span>Surprise publishing</span><span>Fabricated progress</span><span>Mutable learner history</span><span>Unreviewed materials</span></div>
     </div>
   </section>
 

@@ -67,7 +67,7 @@
 
   <button type="button" on:click={() => commandPaletteOpen.set(true)} class="command-trigger">
     <Search />
-    <span>Search courses, lessons, people…</span>
+    <span>{path.startsWith('/studio') ? 'Find a Studio page…' : 'Search courses, lessons, people…'}</span>
     <kbd>⌘ K</kbd>
   </button>
 
@@ -82,7 +82,7 @@
 </header>
 
 <NotificationCenter isOpen={$notificationsOpen} on:change={(event) => (unreadCount = event.detail.unreadCount)} on:close={() => notificationsOpen.set(false)} />
-<CommandPalette isOpen={$commandPaletteOpen} on:close={() => commandPaletteOpen.set(false)} />
+<CommandPalette isOpen={$commandPaletteOpen} studio={path.startsWith('/studio')} on:close={() => commandPaletteOpen.set(false)} />
 
 <style>
   .app-header{position:sticky;top:0;z-index:20;display:grid;grid-template-columns:1fr minmax(18rem,31rem) 1fr;align-items:center;gap:1rem;min-height:4.65rem;padding:0 1.6rem;border-bottom:1px solid var(--wf-border);background:color-mix(in srgb,var(--wf-surface-canvas) 88%,transparent);backdrop-filter:blur(18px)}

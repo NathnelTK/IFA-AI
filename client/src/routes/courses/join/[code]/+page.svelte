@@ -3,10 +3,14 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/stores';
   import { CheckCircle, AlertCircle, Loader2, ArrowRight, UserPlus } from 'lucide-svelte';
-  import { apiErrorMessage, coursesApi, paymentsApi, type CourseInvitePreviewDto } from '$lib/api';
-  import { initSession, session } from '$lib/stores/sessionStore';
+  import { ApiError, apiErrorMessage, authApi, coursesApi, type CourseInvitePreviewDto } from '$lib/api';
+  import { initSession, refreshSession, session } from '$lib/stores/sessionStore';
 
-  $: code = $page.params.code ?? '';
+  $: pathCode = $page.params.code ?? '';
+  $: privateLink = pathCode === 'invitation';
+  $: fragmentLink = privateLink || pathCode === 'share';
+  $: code = fragmentLink ? (authReady ? ($page.url.hash || window.location.hash).slice(1) : '') : pathCode;
+  $: previewKey = `${pathCode}:${code}:${$session.learnerId ?? ''}`;
 
   let loading = true;
   let error = false;
@@ -14,7 +18,11 @@
   let courseInfo: CourseInvitePreviewDto | null = null;
   let enrolling = false;
   let authReady = false;
-  let requestedCode = '';
+  let requestedKey = '';
+  let denied = false;
+  let checkingAccount = false;
+  let waitingForSignIn = false;
+  let accountNotice = '';
   let enrollmentStatus = '';
 
   onMount(async () => {
@@ -24,22 +32,49 @@
     authReady = true;
   });
 
-  $: if (authReady && code && code !== requestedCode) {
-    requestedCode = code;
+  $: if (authReady && previewKey !== requestedKey) {
+    requestedKey = previewKey;
     void loadPreview();
   }
 
   async function loadPreview() {
-    loading = true; error = false; errorMessage = ''; courseInfo = null; enrollmentStatus = '';
-    const requested = code;
+    loading = true; error = false; denied = false; errorMessage = ''; accountNotice = ''; courseInfo = null; enrollmentStatus = '';
+    const requested = previewKey;
     try {
-      const course = await coursesApi.previewJoin(requested);
-      if (code === requested) courseInfo = course;
+      if (fragmentLink && !/^[A-Za-z0-9_-]{43}$/.test(code)) throw new Error('This invitation link is incomplete. Reopen the original link from the sender.');
+      if (privateLink && !$session.authenticated) return;
+      const course = await coursesApi.previewJoin(code, fragmentLink);
+      if (previewKey === requested) courseInfo = course;
     } catch (cause) {
-      if (code === requested) { error = true; errorMessage = apiErrorMessage(cause, 'This invitation is unavailable.'); }
+      if (previewKey === requested) {
+        error = true; denied = privateLink && cause instanceof ApiError && [401, 403].includes(cause.status);
+        errorMessage = apiErrorMessage(cause, 'This invitation is unavailable.');
+      }
     } finally {
-      if (code === requested) loading = false;
+      if (previewKey === requested) loading = false;
     }
+  }
+
+  async function checkAccount() {
+    if (checkingAccount) return;
+    checkingAccount = true;
+    try {
+      const previous = $session.learnerId;
+      const current = await refreshSession();
+      if (current.authenticated && current.learnerId === previous) await loadPreview();
+      if (!current.authenticated) accountNotice = 'Sign in with the invited account, then return here.';
+      waitingForSignIn = !current.authenticated;
+    } finally { checkingAccount = false; }
+  }
+
+  async function requestVerification() {
+    if (!$session.email || checkingAccount) return;
+    checkingAccount = true;
+    try {
+      await authApi.resendVerification($session.email);
+      accountNotice = 'If your account needs verification, check your inbox. After verifying, check access again.';
+    } catch (cause) { accountNotice = apiErrorMessage(cause, 'Could not request email verification.'); }
+    finally { checkingAccount = false; }
   }
 
   async function handleEnroll() {
@@ -47,20 +82,9 @@
     enrolling = true;
     errorMessage = '';
     try {
-      const result = await coursesApi.join(code);
-      // Paid courses answer with { paymentRequired: true } instead of enrolling —
-      // send the learner to checkout.
+      const result = await coursesApi.join(code, fragmentLink);
       enrollmentStatus = result.status;
-      if (result.paymentRequired) {
-        const payment = await paymentsApi.initialize(courseInfo.id, `${window.location.origin}/marketplace`);
-        if (payment.enrollmentStatus === 'PendingApproval') {
-          enrollmentStatus = payment.enrollmentStatus;
-          return;
-        }
-        if (!payment.checkoutUrl) throw new Error('The payment provider did not return a checkout URL.');
-        window.location.assign(payment.checkoutUrl);
-        return;
-      }
+      if (result.paymentRequired) throw new Error('Enrollment for paid courses is paused during early access.');
       if (result.status === 'PendingApproval') {
         return;
       }
@@ -76,12 +100,28 @@
   }
 </script>
 
+<svelte:head><meta name="referrer" content="no-referrer" /></svelte:head>
+<svelte:window on:focus={() => { if (waitingForSignIn) void checkAccount(); }} />
+
 <div class="min-h-screen flex items-center justify-center p-6">
   <div class="w-full max-w-md">
     {#if loading || !authReady}
       <div class="bg-ifa-card rounded-2xl border border-ifa-border p-8 text-center">
         <Loader2 class="w-8 h-8 text-ifa-pine mx-auto mb-4 animate-spin" />
         <p class="text-ifa-text-secondary">Validating share code...</p>
+      </div>
+    {:else if privateLink && ((!error && !$session.authenticated) || denied)}
+      <div class="bg-ifa-card rounded-2xl border border-ifa-border p-8 space-y-4">
+        <h2 class="text-xl font-bold text-ifa-text-primary">{denied ? 'Use the invited account' : 'Sign in to view this invitation'}</h2>
+        <p class="text-sm text-ifa-text-secondary">Sign in with the verified email address that received this invitation. Sign-in opens in a new tab; return here to continue.</p>
+        {#if denied}<p role="alert" class="text-sm text-ifa-text-secondary">{errorMessage}</p>{/if}
+        <div class="flex flex-wrap items-center gap-4">
+          <a href="/login" target="_blank" rel="noopener noreferrer" on:click={() => (waitingForSignIn = true)} class="rounded-lg bg-ifa-pine px-4 py-2 text-sm font-semibold text-white">{denied ? 'Sign in with another account' : 'Sign in'}</a>
+          {#if !$session.authenticated}<a href="/register" target="_blank" rel="noopener noreferrer" on:click={() => (waitingForSignIn = true)} class="text-sm font-semibold text-ifa-pine underline">Create an account</a>{/if}
+          <button type="button" disabled={checkingAccount} on:click={checkAccount} class="text-sm font-semibold text-ifa-pine underline">Check access again</button>
+          {#if denied && $session.email}<button type="button" disabled={checkingAccount} on:click={requestVerification} class="text-sm text-ifa-pine underline">Request verification for my account</button>{/if}
+        </div>
+        {#if accountNotice}<p role="status" class="text-sm text-ifa-text-secondary">{accountNotice}</p>{/if}
       </div>
     {:else if error}
       <div class="bg-ifa-card rounded-2xl border border-ifa-border p-8 text-center">
@@ -127,7 +167,7 @@
               <span>•</span>
               <span>{courseInfo.estimatedDuration}</span>
             </div>
-            {#if courseInfo.isPaid}<p class="mt-3 text-sm font-semibold text-ifa-text-primary">{courseInfo.currency} {courseInfo.priceAmount} through secure checkout</p>{/if}
+            {#if courseInfo.isPaid}<p class="mt-3 text-sm font-semibold text-ifa-text-primary">Enrollment for this paid course is paused.</p>{/if}
             {#if courseInfo.expiresAt}<p class="mt-2 text-xs text-ifa-text-muted">Invitation expires {new Date(courseInfo.expiresAt).toLocaleString()}.</p>{/if}
           {/if}
         </div>
@@ -144,20 +184,20 @@
           <button
             type="button"
             on:click={handleEnroll}
-            disabled={enrolling}
+            disabled={enrolling || courseInfo?.isPaid}
             class="w-full py-3 bg-ifa-pine text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition disabled:opacity-60"
           >
             {#if enrolling}
               <Loader2 class="w-4 h-4 animate-spin" />
               <span>Enrolling…</span>
             {:else}
-              <span>{courseInfo?.isPaid ? 'Continue to Checkout' : courseInfo?.enrollmentMode === 'ApprovalRequired' ? 'Request Enrollment' : 'Enroll Now'}</span>
+              <span>{courseInfo?.isPaid ? 'Enrollment paused' : courseInfo?.enrollmentMode === 'ApprovalRequired' ? 'Request Enrollment' : 'Enroll Now'}</span>
               <ArrowRight class="w-4 h-4" />
             {/if}
           </button>
         {:else}
           <a
-            href={`/register?redirect=/courses/join/${encodeURIComponent(code)}`}
+            href={fragmentLink ? '/register' : `/register?redirect=/courses/join/${encodeURIComponent(code)}`} target={fragmentLink ? '_blank' : undefined} rel="noopener noreferrer" on:click={() => (waitingForSignIn = fragmentLink)}
             class="w-full py-3 bg-ifa-pine text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition"
           >
             <UserPlus class="w-4 h-4" />
@@ -165,8 +205,9 @@
           </a>
           <p class="text-xs text-ifa-text-muted text-center mt-3">
             Already have an account?
-            <a href={`/login?redirect=/courses/join/${encodeURIComponent(code)}`} class="font-semibold text-ifa-pine hover:underline">Sign in</a>
+            <a href={fragmentLink ? '/login' : `/login?redirect=/courses/join/${encodeURIComponent(code)}`} target={fragmentLink ? '_blank' : undefined} rel="noopener noreferrer" on:click={() => (waitingForSignIn = fragmentLink)} class="font-semibold text-ifa-pine hover:underline">Sign in</a>
           </p>
+          {#if fragmentLink}<p class="mt-2 text-center text-xs text-ifa-text-muted">After signing in, return to this tab to enroll.</p>{/if}
         {/if}
 
         <p class="text-xs text-ifa-text-muted text-center mt-4">

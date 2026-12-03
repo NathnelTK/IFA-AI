@@ -20,7 +20,7 @@ namespace IFA.API.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    public class AuthController : BaseApiController
+    public partial class AuthController : BaseApiController
     {
         private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
         private readonly IApplicationDbContext _context;
@@ -58,9 +58,7 @@ namespace IFA.API.Controllers
             _timeProvider = timeProvider;
         }
 
-        private bool DemoAccessEnabled => _environment.IsDevelopment()
-            || _configuration.GetValue<bool>("DemoData:Enabled")
-            || string.Equals(_configuration["DEMO_DATA_ENABLED"], "true", StringComparison.OrdinalIgnoreCase);
+        private bool DemoAccessEnabled => _environment.IsDevelopment();
 
         public sealed class RegisterRequest
         {
@@ -153,6 +151,7 @@ namespace IFA.API.Controllers
                 PasswordHash = PasswordHasher.Hash(request.Password),
                 Role = "Learner",
                 RegistrationIntent = request.AccountType,
+                EducatorOnboardingPending = request.AccountType == "Educator" && _features.Workspaces && _features.UnifiedAuthoring,
                 EmailVerifiedAt = _features.OpaqueSessions ? null : now,
                 PasswordChangedAt = now,
                 AvatarUrl = string.Empty,
@@ -163,24 +162,7 @@ namespace IFA.API.Controllers
             {
                 await _context.ExecuteInTransactionAsync(async () =>
                 {
-                    _context.Add(account);
-                    _context.Add(new AccountRoleGrant
-                    {
-                        AccountId = account.Id,
-                        Role = AccountRoleKind.Learner,
-                        GrantedAt = now
-                    });
-                    _context.Add(new LearnerProfile
-                    {
-                        LearnerId = account.Id,
-                        CurrentLevel = "Not set",
-                        UpdatedAt = now
-                    });
-                    _context.Add(new LearnerState
-                    {
-                        LearnerId = account.Id,
-                        UpdatedAt = now
-                    });
+                    AddNewAccount(account);
                     await _context.SaveChangesAsync(cancellationToken);
 
                     if (_features.OpaqueSessions)
@@ -223,7 +205,7 @@ namespace IFA.API.Controllers
         {
             var cleanEmail = request.Email.Trim().ToLowerInvariant();
             var account = await _context.Learners.FirstOrDefaultAsync(candidate => candidate.Email == cleanEmail, cancellationToken);
-            if (account == null
+            if (account == null || (!DemoAccessEnabled && DemoAccounts.All.Any(demo => demo.Email == cleanEmail))
                 || account.DisabledAt.HasValue
                 || !PasswordHasher.Verify(account.PasswordHash, request.Password))
             {
@@ -257,6 +239,11 @@ namespace IFA.API.Controllers
             {
                 return BadRequest(new { code = "invalid_session_host", message = "This host cannot receive a session." });
             }
+            return await FinishOpaqueLoginAsync(account, context.Value, cancellationToken);
+        }
+
+        private async Task<IActionResult> FinishOpaqueLoginAsync(Learner account, (string Host, AuthSiteScope Site) context, CancellationToken cancellationToken)
+        {
             if (await _context.AccountMfaCredentials.AnyAsync(
                 credential => credential.AccountId == account.Id
                     && credential.VerifiedAt != null
@@ -269,8 +256,8 @@ namespace IFA.API.Controllers
                 {
                     AccountId = account.Id,
                     TokenHash = SHA256.HashData(challengeBytes),
-                    HostScope = context.Value.Host,
-                    SiteScope = context.Value.Site,
+                    HostScope = context.Host,
+                    SiteScope = context.Site,
                     CreatedAt = UtcNow(),
                     ExpiresAt = challengeExpiresAt
                 });
@@ -285,8 +272,8 @@ namespace IFA.API.Controllers
 
             var session = await _sessions.IssueAsync(
                 account.Id,
-                context.Value.Host,
-                context.Value.Site,
+                context.Host,
+                context.Site,
                 mfaLevel: 0,
                 Request.Headers.UserAgent.FirstOrDefault(),
                 HttpContext.Connection.RemoteIpAddress?.ToString(),
@@ -306,13 +293,14 @@ namespace IFA.API.Controllers
             {
                 return Unauthorized(new { code = "invalid_mfa_challenge", message = "The MFA challenge is invalid or expired." });
             }
+            await using var transaction = await CourseAccess.BeginMutationAsync(_context, cancellationToken);
             var now = UtcNow();
             var challenge = await _context.MfaLoginChallenges.SingleOrDefaultAsync(candidate =>
                 candidate.TokenHash == challengeHash
                 && candidate.ConsumedAt == null
                 && candidate.ExpiresAt > now,
                 cancellationToken);
-            if (challenge == null
+            if (challenge == null || !await _context.Learners.AnyAsync(a => a.Id == challenge.AccountId && a.DisabledAt == null, cancellationToken)
                 || !await ValidateMfaCodeAsync(challenge.AccountId, request.Code, cancellationToken))
             {
                 return Unauthorized(new { code = "invalid_mfa_code", message = "The MFA code is invalid or expired." });
@@ -329,6 +317,7 @@ namespace IFA.API.Controllers
                 Request.Headers.UserAgent.FirstOrDefault(),
                 HttpContext.Connection.RemoteIpAddress?.ToString(),
                 cancellationToken: cancellationToken);
+            if (transaction != null) await transaction.CommitAsync(cancellationToken);
             return Ok(SessionResponse(account, session));
         }
 
@@ -504,7 +493,7 @@ namespace IFA.API.Controllers
                 return BadRequest(new { code = "invalid_verification_token", message = "The verification link is invalid or expired." });
             }
             var account = await _context.Learners.SingleAsync(candidate => candidate.Id == accountId.Value, cancellationToken);
-            account.EmailVerifiedAt ??= UtcNow();
+            account.EmailVerifiedAt = UtcNow();
             await _context.SaveChangesAsync(cancellationToken);
             return NoContent();
         }
@@ -518,7 +507,8 @@ namespace IFA.API.Controllers
             var account = await _context.Learners.FirstOrDefaultAsync(
                 candidate => candidate.Email == request.Email.Trim().ToLowerInvariant(),
                 cancellationToken);
-            if (account != null && !account.EmailVerifiedAt.HasValue && !account.DisabledAt.HasValue)
+            if (account != null && !account.DisabledAt.HasValue && (!account.EmailVerifiedAt.HasValue
+                || (account.GoogleSubject == null && account.EmailVerifiedAt == account.CreatedAt)))
             {
                 var token = await _accountTokens.IssueAsync(
                     account.Id,
@@ -540,7 +530,7 @@ namespace IFA.API.Controllers
                 candidate => candidate.Email == request.Email.Trim().ToLowerInvariant(),
                 cancellationToken);
             string? developmentToken = null;
-            if (account != null && !account.DisabledAt.HasValue)
+            if (account != null && account.GoogleSubject == null && !account.DisabledAt.HasValue)
             {
                 var token = await _accountTokens.IssueAsync(
                     account.Id,
@@ -572,6 +562,8 @@ namespace IFA.API.Controllers
                 return BadRequest(new { code = "invalid_reset_token", message = "The reset link is invalid or expired." });
             }
             var account = await _context.Learners.SingleAsync(candidate => candidate.Id == accountId.Value, cancellationToken);
+            if (account.GoogleSubject != null || account.DisabledAt.HasValue)
+                return BadRequest(new { code = "invalid_reset_token", message = "The reset link is invalid or expired." });
             var now = UtcNow();
             account.PasswordHash = PasswordHasher.Hash(request.Password);
             account.PasswordChangedAt = now;
@@ -694,11 +686,17 @@ namespace IFA.API.Controllers
                     .ToListAsync(cancellationToken)
                 : [];
 
+            var earlyAccessWorkspaceId = _features.Workspaces && _features.UnifiedAuthoring && account.EarlyAccessWorkspaceId.HasValue
+                ? await EarlyAccessDrafts.Workspaces(_context, accountId).Select(w => (Guid?)w.Id).SingleOrDefaultAsync(cancellationToken) : null;
             return Ok(new
             {
                 account.Id,
                 account.Name,
                 account.Email,
+                educatorOnboardingRequired = _features.Workspaces && _features.UnifiedAuthoring && account.EducatorOnboardingPending
+                    && account.DisabledAt == null && account.EmailVerifiedAt.HasValue && account.RegistrationIntent == "Educator"
+                    && workspaces.Count == 0 && !roles.Contains(AccountRoleKind.Educator.ToString()),
+                earlyAccessWorkspaceId,
                 accountType = account.Role.Equals("Educator", StringComparison.OrdinalIgnoreCase)
                     ? "Educator"
                     : account.RegistrationIntent,
@@ -756,6 +754,14 @@ namespace IFA.API.Controllers
                 account.AvatarUrl,
                 account.OverallProgress
             });
+        }
+
+        private void AddNewAccount(Learner account)
+        {
+            _context.Add(account);
+            _context.Add(new AccountRoleGrant { AccountId = account.Id, Role = AccountRoleKind.Learner, GrantedAt = account.CreatedAt });
+            _context.Add(new LearnerProfile { LearnerId = account.Id, CurrentLevel = "Not set", UpdatedAt = account.CreatedAt });
+            _context.Add(new LearnerState { LearnerId = account.Id, UpdatedAt = account.CreatedAt });
         }
 
         private async Task QueueSecurityEmailAsync(

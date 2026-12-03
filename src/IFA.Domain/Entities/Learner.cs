@@ -8,15 +8,23 @@ namespace IFA.Domain.Entities
         public Guid Id { get; set; } = Guid.NewGuid();
         public string Name { get; set; } = string.Empty;
         public string Email { get; set; } = string.Empty;
+        [System.Text.Json.Serialization.JsonIgnore]
         public string? PasswordHash { get; set; }
         public string Role { get; set; } = "Learner";
         public string RegistrationIntent { get; set; } = "Learner";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? GoogleSubject { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool EducatorOnboardingPending { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
+        public Guid? EarlyAccessWorkspaceId { get; set; }
         public string AvatarUrl { get; set; } = string.Empty;
         public int OverallProgress { get; set; } = 0;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime? EmailVerifiedAt { get; set; }
         public DateTime? DisabledAt { get; set; }
         public DateTime? PasswordChangedAt { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore]
         public Guid SecurityStamp { get; set; } = Guid.NewGuid();
         public long AuthorizationVersion { get; set; }
 

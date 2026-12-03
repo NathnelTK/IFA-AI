@@ -1,5 +1,6 @@
 import { get, writable } from 'svelte/store';
-import { ApiError, authApi, getAuthToken, setAuthToken, type LearnerMeDto } from '$lib/api';
+import { api, ApiError, authApi, getAuthToken, setAuthToken, type LearnerMeDto } from '$lib/api';
+import { localReturnPath } from '$lib/auth/returnPath';
 import { setPreferenceScope } from './preferencesStore';
 
 export interface SessionState {
@@ -13,6 +14,8 @@ export interface SessionState {
 	role: string | null;
 	accountType: 'Learner' | 'Educator' | null;
 	educatorVerificationRequired: boolean;
+	educatorOnboardingRequired: boolean;
+	earlyAccessWorkspaceId: string | null;
 	roles: string[];
 	workspaces: LearnerMeDto['workspaces'];
 	studioFeatures: LearnerMeDto['studioFeatures'];
@@ -44,6 +47,8 @@ const initialState: SessionState = {
 	role: null,
 	accountType: null,
 	educatorVerificationRequired: false,
+	educatorOnboardingRequired: false,
+	earlyAccessWorkspaceId: null,
 	roles: [],
 	workspaces: [],
 	studioFeatures: { unifiedAuthoring: false, assetUploads: false, publicPresence: false },
@@ -128,6 +133,8 @@ function applyMe(me: LearnerMeDto, demo: boolean): SessionState {
 		role: me.role ?? null,
 		accountType: me.accountType ?? (me.role === 'Educator' ? 'Educator' : 'Learner'),
 		educatorVerificationRequired: me.educatorVerificationRequired ?? false,
+		educatorOnboardingRequired: me.educatorOnboardingRequired ?? false,
+		earlyAccessWorkspaceId: me.earlyAccessWorkspaceId ?? null,
 		roles: me.roles ?? [me.role].filter(Boolean),
 		workspaces,
 		studioFeatures: me.studioFeatures ?? initialState.studioFeatures,
@@ -144,6 +151,18 @@ export async function signIn(email: string, password: string): Promise<SessionSt
 	const me = await authApi.me();
 	if (version !== authenticationVersion) return get(session);
 	return applyMe(me, false);
+}
+
+export function signInDestination(state: SessionState, requested: string | null): string {
+	if (state.educatorOnboardingRequired) return '/onboarding/educator';
+	if (state.educatorVerificationRequired) return state.earlyAccessWorkspaceId ? '/studio/create' : '/apply/educator';
+	return localReturnPath(requested) ?? (state.roles.includes('Educator') ? '/studio/courses' : '/app');
+}
+
+export async function completeGoogleMfa(code: string): Promise<SessionState> {
+	await api.post('/auth/google/mfa', { code });
+	setAuthToken(null);
+	return refreshSession();
 }
 
 export async function completeMfaSignIn(challengeToken: string, code: string): Promise<SessionState> {

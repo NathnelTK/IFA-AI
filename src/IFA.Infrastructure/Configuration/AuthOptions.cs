@@ -15,6 +15,14 @@ namespace IFA.Infrastructure.Configuration
         public string[] AppHosts { get; set; } = ["app.witforge.com"];
         public string[] PublicHosts { get; set; } = ["witforge.com", "www.witforge.com"];
         public List<SsoClientOptions> Clients { get; set; } = [];
+        public List<EducatorPreapproval> PreapprovedEducators { get; set; } = [];
+    }
+
+    public sealed class EducatorPreapproval
+    {
+        public string Email { get; set; } = string.Empty;
+        public string WorkspaceType { get; set; } = "Individual";
+        public string? OrganizationName { get; set; }
     }
 
     public sealed class SsoClientOptions

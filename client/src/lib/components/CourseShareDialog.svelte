@@ -1,16 +1,21 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { Share2, Copy, X, Lock, Loader2 } from 'lucide-svelte';
+  import { Share2, Copy, X, Lock, Loader2, Mail } from 'lucide-svelte';
   import { coursesApi } from '$lib/api';
 
   export let isOpen = false;
   export let courseId = '';
   export let courseTitle = '';
+  export let privateInvite = false;
 
   const dispatch = createEventDispatcher();
 
   let shareUrl = '';
   let shareCode = '';
+  let recipientEmail = '';
+  let emailQueued = false;
+  let expiresAt = '';
+  let requestVersion = 0;
   let copied = false;
   let generating = false;
   let error = '';
@@ -22,6 +27,7 @@
   }
 
   async function handleGenerateShareLink() {
+    if (generating) return;
     if (!courseId) {
       error = 'This course cannot be shared yet.';
       return;
@@ -29,18 +35,19 @@
     generating = true;
     error = '';
     const requestedCourse = courseId;
+    const version = ++requestVersion;
     try {
-      // Ask the backend for a real, persisted share code, then build the
-      // sendable URL from the current origin.
-      const result = await coursesApi.share(courseId);
-      if (!isOpen || requestedCourse !== courseId) return;
-      shareCode = result.shareCode;
-      const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      shareUrl = `${origin}/courses/join/${shareCode}`;
+      const result = await coursesApi.share(courseId, privateInvite ? recipientEmail.trim() : undefined);
+      if (!isOpen || requestedCourse !== courseId || version !== requestVersion) return;
+      emailQueued = result.emailQueued;
+      expiresAt = result.expiresAt;
+      shareCode = result.shareCode || '';
+      if (result.shareUrl) shareUrl = `${window.location.origin}${result.shareUrl}`;
+      else if (!emailQueued) throw new Error('No invitation link was returned.');
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Could not create a share link.';
+      if (version === requestVersion) error = cause instanceof Error ? cause.message : 'Could not create a share link.';
     } finally {
-      generating = false;
+      if (version === requestVersion) generating = false;
     }
   }
 
@@ -56,6 +63,12 @@
 
   function handleClose() {
     isOpen = false;
+    requestVersion++;
+    generating = false;
+    copied = false;
+    emailQueued = false;
+    recipientEmail = '';
+    expiresAt = '';
     shareUrl = '';
     shareCode = '';
     error = '';
@@ -68,7 +81,7 @@
       <div class="flex items-center justify-between px-6 py-4 border-b border-ifa-border">
         <div class="flex items-center gap-2">
           <Share2 class="w-5 h-5 text-ifa-pine" />
-          <h3 id="share-course-title" class="text-lg font-bold text-ifa-text-primary">Share Course</h3>
+          <h3 id="share-course-title" class="text-lg font-bold text-ifa-text-primary">{privateInvite ? 'Invite a learner' : 'Share Course'}</h3>
         </div>
         <button
           type="button"
@@ -91,9 +104,15 @@
           <p role="alert" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p>
         {/if}
 
-        {#if shareUrl}
+        {#if emailQueued}
+          <p role="status" class="rounded-lg bg-ifa-card-muted p-4 text-sm text-ifa-text-primary">Invitation email queued for <strong>{recipientEmail.trim()}</strong>. Delivery is not confirmed.</p>
+        {:else if shareUrl}
           <div class="bg-ifa-card-muted rounded-lg p-4">
-            <p class="text-xs text-ifa-text-secondary mb-2">Share Link</p>
+            {#if privateInvite}
+              <p role="status" class="mb-3 text-sm text-ifa-text-primary">No email was queued. Send this link to <strong>{recipientEmail.trim()}</strong> from your email client, or copy it to send privately.</p>
+              <a class="mb-3 inline-flex items-center gap-2 text-sm font-semibold text-ifa-pine underline" href={`mailto:${encodeURIComponent(recipientEmail.trim())}?subject=${encodeURIComponent('Your private course invitation on Witforge')}&body=${encodeURIComponent(`Sign in with this verified email address to view your invitation:\n\n${shareUrl}`)}`}><Mail class="w-4 h-4" />Open email client</a>
+            {/if}
+            <p class="text-xs text-ifa-text-secondary mb-2">{privateInvite ? 'Private invitation link' : 'Share Link'}</p>
             <div class="flex items-center gap-2">
               <input
                 type="text"
@@ -115,28 +134,30 @@
                 {/if}
               </button>
             </div>
-            <p class="text-xs text-ifa-text-muted mt-2">Share Code: <span class="font-mono font-semibold">{shareCode}</span></p>
+            {#if shareCode && !privateInvite}<p class="text-xs text-ifa-text-muted mt-2 break-all">Share Code: <span class="font-mono font-semibold">{shareCode}</span></p>{/if}
           </div>
         {:else}
-          <button
-            type="button"
-            on:click={handleGenerateShareLink}
-            disabled={generating}
-            class="w-full py-2.5 bg-ifa-pine text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition disabled:opacity-60"
-          >
-            {#if generating}
-              <Loader2 class="w-4 h-4 animate-spin" />
-              <span>Generating…</span>
-            {:else}
-              <Share2 class="w-4 h-4" />
-              <span>Generate Share Link</span>
+          <form class="space-y-3" on:submit|preventDefault={handleGenerateShareLink}>
+            {#if privateInvite}
+              <label class="block text-sm font-semibold text-ifa-text-primary">Recipient email
+                <input type="email" required maxlength="256" autocomplete="off" bind:value={recipientEmail} disabled={generating} placeholder="learner@example.com" class="mt-1 w-full rounded-lg border border-ifa-border bg-ifa-card px-3 py-2 text-sm" />
+              </label>
+              <p class="text-xs text-ifa-text-secondary">This single-use invitation expires in seven days. Only the account with this verified email can view or redeem it.</p>
             {/if}
-          </button>
+            <button type="submit" disabled={generating} class="w-full py-2.5 bg-ifa-pine text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2 hover:bg-emerald-800 transition disabled:opacity-60">
+              {#if generating}
+                <Loader2 class="w-4 h-4 animate-spin" /><span>Generating...</span>
+              {:else}
+                <Share2 class="w-4 h-4" /><span>{privateInvite ? 'Create invitation' : 'Generate Share Link'}</span>
+              {/if}
+            </button>
+          </form>
         {/if}
+        {#if expiresAt}<p class="text-xs text-ifa-text-secondary">Expires {new Date(expiresAt).toLocaleString()}.</p>{/if}
 
         <div class="flex items-center gap-2 text-xs text-ifa-text-muted">
           <Lock class="w-3 h-3" />
-          <span>Enrollment still follows the course's access, approval, and payment rules. Only published courses can be shared.</span>
+          <span>Enrollment still follows the course's access rules. {privateInvite ? 'An invitation does not grant educator or team permissions.' : 'Only course managers can issue private invitations.'}</span>
         </div>
       </div>
     </dialog>

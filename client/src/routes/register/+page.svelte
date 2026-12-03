@@ -5,15 +5,13 @@
   import { ArrowRight, Code2, Lock, Mail, User, CheckCircle2, Loader2 } from 'lucide-svelte';
   import { ApiError, apiErrorMessage } from '$lib/api';
   import { AUTH_LIMITS, validateRegistration, type RegistrationField } from '$lib/auth/validation';
-  import { register } from '$lib/stores/sessionStore';
+  import { register, signInDestination } from '$lib/stores/sessionStore';
+  import GoogleSignInButton from '$lib/components/GoogleSignInButton.svelte';
+  import { localReturnPath } from '$lib/auth/returnPath';
 
   // Optional ?redirect=/path — after registration we send the new learner back
   // where they started (e.g. a shared course link or the chat page).
   $: redirectTarget = $page.url.searchParams.get('redirect');
-
-  function safeRedirect(target: string | null): string | null {
-    return target?.startsWith('/') && !target.startsWith('//') ? target : null;
-  }
 
   let accountType: 'Learner' | 'Educator' = 'Learner';
   let name = '';
@@ -82,7 +80,7 @@
         status = outcome.message ?? 'Check your email to verify your account.';
         return;
       }
-      const destination = safeRedirect(redirectTarget) ?? (accountType === 'Educator' ? '/apply/educator' : '/app');
+      const destination = outcome.session ? signInDestination(outcome.session, redirectTarget) : '/login';
       await goto(destination);
     } catch (cause) {
       applyRateLimit(cause);
@@ -129,7 +127,7 @@
         <div role="status" class="mb-4 rounded-xl border border-ifa-pine/30 bg-ifa-pine/10 p-3 text-sm text-ifa-text-primary">
           <p>{status}</p>
           {#if verificationPending}
-            <a class="mt-2 inline-flex font-semibold text-ifa-pine" href={accountType === 'Educator' ? '/login?redirect=%2Fapply%2Feducator' : safeRedirect(redirectTarget) ? `/login?redirect=${encodeURIComponent(safeRedirect(redirectTarget)!)}` : '/login'}>Continue to sign in</a>
+            <a class="mt-2 inline-flex font-semibold text-ifa-pine" href={localReturnPath(redirectTarget) ? `/login?redirect=${encodeURIComponent(redirectTarget!)}` : '/login'}>Continue to sign in</a>
           {/if}
         </div>
       {/if}
@@ -144,7 +142,7 @@
             </label>
             <label class="flex cursor-pointer items-start gap-2 border border-ifa-border bg-ifa-card-muted p-3" class:border-ifa-pine={accountType === 'Educator'}>
               <input type="radio" bind:group={accountType} value="Educator" />
-              <span><strong class="block text-xs text-ifa-text-primary">Teach</strong><small class="text-ifa-text-muted">Apply for an educator workspace</small></span>
+              <span><strong class="block text-xs text-ifa-text-primary">Teach</strong><small class="text-ifa-text-muted">Start a teaching workspace</small></span>
             </label>
           </div>
         </fieldset>
@@ -250,10 +248,11 @@
           {/if}
         </button>
       </form>
+      {#if !verificationPending}<GoogleSignInButton intent={accountType} returnTo={redirectTarget} />{/if}
 
       <p class="mt-4 rounded-xl bg-ifa-card-muted p-3 text-xs leading-relaxed text-ifa-text-secondary">
         {accountType === 'Educator'
-          ? 'Educator accounts continue to a focused verification step. Learning and teaching tools stay locked until approval.'
+          ? 'Choose a solo or organization workspace after sign-up. Where early access is enabled, you can start a private draft before verification. Publishing and team management require approval.'
           : 'Learner accounts can take courses immediately and apply for educator access later.'}
       </p>
 

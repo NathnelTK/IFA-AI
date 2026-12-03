@@ -12,7 +12,7 @@ using Microsoft.Extensions.Options;
 
 namespace IFA.Infrastructure.Services
 {
-    public sealed class AssetProcessingBackgroundService : BackgroundService
+    public sealed partial class AssetProcessingBackgroundService : BackgroundService
     {
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly IObjectStorageService _storage;
@@ -127,6 +127,11 @@ namespace IFA.Infrastructure.Services
                     && candidate.LeaseToken == lease.Token,
                     execution.Token);
                 var asset = await db.Assets.SingleAsync(candidate => candidate.Id == job.AssetId, execution.Token);
+                if (job.Kind == LocalVideoTranscriber.JobKind)
+                {
+                    await TranscribeAsync(scope.ServiceProvider, db, job, asset, lease, execution.Token);
+                    return;
+                }
                 if (job.Kind == "Extract")
                 {
                     await ExtractAsync(scope.ServiceProvider, db, job, asset, lease, execution.Token);
@@ -136,6 +141,15 @@ namespace IFA.Infrastructure.Services
                 {
                     throw new InvalidOperationException($"Unsupported asset job kind '{job.Kind}'.");
                 }
+                if (IsLessonMedia(asset) && asset.Status == AssetStatus.Clean && asset.ScannedAt.HasValue && asset.CleanStorageKey != null)
+                {
+                    job.State = "Succeeded";
+                    job.UpdatedAt = UtcNow();
+                    job.CompletedAt = job.UpdatedAt;
+                    ClearLease(job);
+                    await db.SaveChangesAsync(execution.Token);
+                    return;
+                }
                 if (asset.Status is not (AssetStatus.Quarantined or AssetStatus.Scanning))
                 {
                     throw new InvalidOperationException("Only quarantined assets can be scanned.");
@@ -144,7 +158,10 @@ namespace IFA.Infrastructure.Services
                 asset.UpdatedAt = UtcNow();
                 await db.SaveChangesAsync(execution.Token);
 
-                await using var content = await _storage.OpenReadAsync(asset.QuarantineStorageKey, execution.Token);
+                var scanKey = asset.QuarantineStorageKey;
+                if (IsLessonMedia(asset))
+                    scanKey = await StageVideoMediaAsync(asset, execution.Token);
+                await using var content = await _storage.OpenReadAsync(scanKey, execution.Token);
                 var result = await _scanner.ScanAsync(content, execution.Token);
                 await db.Entry(job).ReloadAsync(execution.Token);
                 if (job.LeaseToken != lease.Token || job.State != "Running")
@@ -160,18 +177,18 @@ namespace IFA.Infrastructure.Services
                 {
                     asset.Status = AssetStatus.Rejected;
                     asset.RejectionCode = "checksum_mismatch";
-                    await _storage.DeleteAsync(asset.QuarantineStorageKey, execution.Token);
+                    await _storage.DeleteAsync(scanKey, execution.Token);
                 }
                 else if (!result.IsClean)
                 {
                     asset.Status = AssetStatus.Infected;
                     asset.RejectionCode = "malware_detected";
-                    await _storage.DeleteAsync(asset.QuarantineStorageKey, execution.Token);
+                    await _storage.DeleteAsync(scanKey, execution.Token);
                 }
                 else
                 {
                     asset.CleanStorageKey = $"private/{asset.WorkspaceId:N}/{asset.Id:N}/{asset.OriginalFileName}";
-                    await _storage.PromoteAsync(asset.QuarantineStorageKey, asset.CleanStorageKey, execution.Token);
+                    await _storage.PromoteAsync(scanKey, asset.CleanStorageKey, execution.Token);
                     asset.Status = AssetStatus.Clean;
                     asset.RejectionCode = null;
                     if (asset.Purpose == "CourseMaterial" && (AssetContentExtractor.IsTextDocument(asset.ContentType)
@@ -325,7 +342,19 @@ namespace IFA.Infrastructure.Services
             job.CompletedAt = terminal ? now : null;
             job.UpdatedAt = now;
             ClearLease(job);
+            if (job.Kind == LocalVideoTranscriber.JobKind)
+            {
+                job.ErrorCode = exception is VideoTranscriptionException reason ? reason.Code : "video_processing_unavailable";
+                job.ErrorDetail = exception is VideoTranscriptionException ? exception.Message : "The asset worker could not process this video. Check private storage and worker availability.";
+                await db.SaveChangesAsync(cancellationToken);
+                return; // An optional caption failure never changes the scanned asset or its material sources.
+            }
             var asset = await db.Assets.SingleAsync(candidate => candidate.Id == job.AssetId, cancellationToken);
+            if (job.Kind == "Scan" && IsLessonMedia(asset) && asset.Status is not (AssetStatus.Scanning or AssetStatus.Quarantined))
+            {
+                await db.SaveChangesAsync(cancellationToken);
+                return; // A duplicate scanner must not revoke an already clean upload or resurrect a removed one.
+            }
             if (job.Kind == "Extract")
             {
                 // Extraction never promotes a quarantined, revoked or deleted asset back to Clean.

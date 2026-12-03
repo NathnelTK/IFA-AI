@@ -17,7 +17,7 @@
   Skip to content
 </a>
 
-<div class="flex min-h-screen bg-ifa-bg text-ifa-text-primary antialiased selection:bg-[#C7F464] selection:text-[#17221C]">
+<div class:studio-shell={mode === 'studio'} class="flex min-h-screen bg-ifa-bg text-ifa-text-primary antialiased selection:bg-[#C7F464] selection:text-[#17221C]">
   {#if !$desktopSidebarCollapsed}<div transition:fly={{ x: -18, duration: 180 }}><Sidebar {activeTab} {mode} on:close={collapseSidebar} /></div>{/if}
   <div class="flex min-w-0 flex-1 flex-col">
     <Header />

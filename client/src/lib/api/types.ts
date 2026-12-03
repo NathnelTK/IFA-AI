@@ -75,6 +75,8 @@ export interface LearnerMeDto {
 	role: string;
 	accountType?: 'Learner' | 'Educator';
 	educatorVerificationRequired?: boolean;
+	educatorOnboardingRequired?: boolean;
+	earlyAccessWorkspaceId?: string | null;
 	roles?: string[];
 	workspaces?: Array<{
 		id: string;
@@ -274,6 +276,7 @@ export interface CourseDetailDto {
 	requirePassingQuizzes?: boolean;
 	courseAssistantEnabled?: boolean;
 	awardsCertificate?: boolean;
+	contentProtectionEnabled?: boolean;
 	appearance?: CourseAppearanceDto | null;
 	appearanceVersion?: number;
 	assignmentCount?: number;

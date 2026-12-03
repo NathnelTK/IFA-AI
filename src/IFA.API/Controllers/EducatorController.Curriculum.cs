@@ -58,7 +58,11 @@ public partial class EducatorController
             GeneratedAt = original.GeneratedAt
         };
         foreach (var lesson in original.Lessons.OrderBy(l => l.LessonNumber))
-            copy.Lessons.Add(CopyLesson(lesson, copy.Id, copy.Lessons.Count + 1, lesson.Title));
+        {
+            var lessonCopy = CopyLesson(lesson, copy.Id, copy.Lessons.Count + 1, lesson.Title);
+            await SaveLessonMediaAsync(course, lessonCopy, lesson.VideoUrl, lesson.CaptionUrl, ct);
+            copy.Lessons.Add(lessonCopy);
+        }
         foreach (var quiz in original.Quizzes.OrderBy(q => q.OrderIndex))
         {
             var quizCopy = new Quiz { ModuleId = copy.Id, Title = quiz.Title, PassingScorePercentage = quiz.PassingScorePercentage, Kind = quiz.Kind, OrderIndex = quiz.OrderIndex };
@@ -89,6 +93,7 @@ public partial class EducatorController
         if (original == null) return NotFound(new { message = "Lesson not found in this module." });
         if (module!.Lessons.Count >= 100) return BadRequest(new { message = "A module can contain at most 100 lessons." });
         var copy = CopyLesson(original, moduleId, module.Lessons.Max(l => l.LessonNumber) + 1, CopyTitle(original.Title));
+        await SaveLessonMediaAsync(course, copy, original.VideoUrl, original.CaptionUrl, ct);
         _context.Add(copy);
         await SyncProjectAsync(course, ct);
         await _context.SaveChangesAsync(ct);
@@ -102,6 +107,7 @@ public partial class EducatorController
         ModuleId = moduleId, LessonNumber = number, Title = title, Summary = original.Summary,
         ContentMarkdown = original.ContentMarkdown, ReadingTimeMinutes = original.ReadingTimeMinutes,
         YouTubeVideoId = original.YouTubeVideoId, YouTubeVideoTitle = original.YouTubeVideoTitle,
+        VideoUrl = original.VideoUrl, CaptionUrl = original.CaptionUrl, TranscriptText = original.TranscriptText, TranscriptLanguage = original.TranscriptLanguage,
         ScholarxivCitationDoi = original.ScholarxivCitationDoi, ScholarxivPaperTitle = original.ScholarxivPaperTitle
     };
 

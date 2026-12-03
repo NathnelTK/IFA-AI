@@ -5,7 +5,9 @@
   import { ArrowRight, Check, Loader2, Lock, Mail, ShieldCheck } from 'lucide-svelte';
   import { ApiError, apiErrorMessage, authApi, type DemoAccountDto } from '$lib/api';
   import { AUTH_LIMITS, validateLogin, validateMfaCode, type LoginField } from '$lib/auth/validation';
-  import { signIn, continueAsDemo, completeMfaSignIn, MfaRequiredError } from '$lib/stores/sessionStore';
+  import { signIn, continueAsDemo, completeMfaSignIn, completeGoogleMfa, signInDestination, MfaRequiredError } from '$lib/stores/sessionStore';
+  import GoogleSignInButton from '$lib/components/GoogleSignInButton.svelte';
+  import { localReturnPath } from '$lib/auth/returnPath';
 
   $: redirectTarget = $page.url.searchParams.get('redirect');
   let email = '';
@@ -26,6 +28,13 @@
   $: mfaError = validateMfaCode(mfaCode);
 
   onMount(async () => {
+    const reason = $page.url.searchParams.get('google');
+    if (reason === 'mfa') { mfaChallenge = 'google'; notice = 'Enter your Witforge authenticator or recovery code.'; }
+    else if (reason === 'cancelled') notice = 'Google sign-in was cancelled or expired. No session was created.';
+    else if (reason === 'existing_sign_in_method') error = 'This email already has a Witforge account. Use its original sign-in method; the accounts were not linked.';
+    else if (reason === 'register_first') notice = 'Create an account first and choose Learn or Teach before continuing with Google.';
+    else if (reason === 'email_verification_required') { notice = 'Check your email to verify this address, then continue with Google. To resend, enter your email below.'; verificationRequired = true; }
+    else if (reason) error = reason === 'unavailable' ? 'Google sign-in is unavailable on this site. Use email instead.' : 'Google sign-in could not be verified. Start again or use your original sign-in method.';
     try { demoAccounts = await authApi.demoAccounts(); }
     catch { demoAccounts = []; }
     finally { demoLoading = false; }
@@ -38,7 +47,7 @@
   function edit() {
     error = '';
     notice = '';
-    verificationRequired = false;
+    verificationRequired = $page.url.searchParams.get('google') === 'email_verification_required';
   }
 
   function focusFirstError() {
@@ -102,15 +111,9 @@
     verificationRequired = false;
     try {
       const activeSession = mfaChallenge
-        ? await completeMfaSignIn(mfaChallenge, mfaCode.trim())
+        ? mfaChallenge === 'google' ? await completeGoogleMfa(mfaCode.trim()) : await completeMfaSignIn(mfaChallenge, mfaCode.trim())
         : await signIn(email.trim(), password);
-      const requestedTarget = redirectTarget?.startsWith('/') && !redirectTarget.startsWith('//') ? redirectTarget : null;
-      const target = activeSession.educatorVerificationRequired
-        ? '/apply/educator'
-        : activeSession.roles.includes('Educator')
-          ? '/studio/courses'
-          : requestedTarget ?? '/app';
-      await goto(target, { replaceState: true });
+      await goto(signInDestination(activeSession, redirectTarget), { replaceState: true });
     } catch (cause) {
       if (cause instanceof MfaRequiredError) {
         mfaChallenge = cause.challengeToken;
@@ -153,7 +156,7 @@
     edit();
     try {
       await continueAsDemo();
-      const target = redirectTarget?.startsWith('/') && !redirectTarget.startsWith('//') ? redirectTarget : '/app';
+      const target = localReturnPath(redirectTarget) ?? '/app';
       await goto(target);
     } catch (cause) {
       applyRateLimit(cause);
@@ -190,7 +193,7 @@
 
       {#if error}<p role="alert" class="auth-error">{error}</p>{/if}
       {#if notice}<p role="status" class="auth-notice">{notice}</p>{/if}
-      {#if verificationRequired}<button type="button" class="verification-button" on:click={resendVerification} disabled={submitting || cooldownSeconds > 0}>Resend verification email</button>{/if}
+      {#if verificationRequired}<button type="button" class="verification-button" on:click={resendVerification} disabled={!email.trim() || submitting || cooldownSeconds > 0}>Resend verification email</button>{/if}
       <form novalidate on:submit|preventDefault={submit}>
         {#if mfaChallenge}
           <label for="mfa-code">Authenticator or recovery code</label>
@@ -209,6 +212,7 @@
           {#if submitting}<Loader2 class="animate-spin" />{/if}{cooldownSeconds > 0 ? `Try again in ${cooldownSeconds}s` : mfaChallenge ? 'Verify and continue' : 'Sign in'}<ArrowRight />
         </button>
       </form>
+	  {#if !mfaChallenge}<GoogleSignInButton intent="SignIn" returnTo={redirectTarget} />{/if}
 
       <p class="create-account">New to Witforge? <a href={`/register${redirectTarget ? `?redirect=${encodeURIComponent(redirectTarget)}` : ''}`}>Create an account</a></p>
 

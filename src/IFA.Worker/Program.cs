@@ -50,13 +50,7 @@ if (statusOnly)
 
 if (migrateOnly)
 {
-    var seedDemoData = builder.Environment.IsDevelopment()
-        || string.Equals(
-            builder.Configuration["ASPNETCORE_ENVIRONMENT"],
-            Environments.Development,
-            StringComparison.OrdinalIgnoreCase)
-        || builder.Configuration.GetValue<bool>("DemoData:Enabled")
-        || builder.Configuration.GetValue<bool>("DEMO_DATA_ENABLED");
+    var seedDemoData = builder.Environment.IsDevelopment();
     await DatabaseMigrator.MigrateAsync(host.Services, logger, seedDemoData: seedDemoData);
     return;
 }

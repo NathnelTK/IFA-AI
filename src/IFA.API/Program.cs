@@ -15,6 +15,8 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.OpenApi;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
@@ -169,6 +171,10 @@ if (string.IsNullOrWhiteSpace(jwtKey)
 
 var opaqueSessionsEnabled = builder.Configuration.GetValue<bool>("Features:OpaqueSessions");
 var defaultAuthScheme = opaqueSessionsEnabled ? AuthSchemes.OpaqueBff : AuthSchemes.LegacyJwt;
+builder.Services.AddSingleton<IConfigurationManager<OpenIdConnectConfiguration>>(
+    new ConfigurationManager<OpenIdConnectConfiguration>(GoogleSignIn.Issuer + "/.well-known/openid-configuration", new OpenIdConnectConfigurationRetriever()));
+builder.Services.AddHttpClient<GoogleSignIn>(client => { client.Timeout = TimeSpan.FromSeconds(12); client.MaxResponseContentBufferSize = 65536; })
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddAuthentication(options =>
 {
     options.DefaultAuthenticateScheme = defaultAuthScheme;
@@ -301,6 +307,7 @@ app.Use(async (context, next) =>
         && !context.User.IsInRole("Educator");
     var path = context.Request.Path;
     var verificationAllowed = path.StartsWithSegments("/api/auth")
+        || context.GetEndpoint()?.Metadata.GetMetadata<AllowPendingEducatorAttribute>() != null
         || path.StartsWithSegments("/api/workspaces/applications")
         || path.StartsWithSegments("/api/health");
     if (pendingEducator && path.StartsWithSegments("/api") && !verificationAllowed)

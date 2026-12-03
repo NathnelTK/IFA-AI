@@ -25,6 +25,7 @@ namespace IFA.Application.Common.Interfaces
     /// </summary>
     public interface ISourceAnalysisService
     {
+        Task<List<SourceConflict>> InspectAsync(EducatorProject project, CancellationToken ct = default);
         Task<SourceAnalysisResult> AnalyzeAsync(EducatorProject project, CancellationToken ct = default);
     }
 }

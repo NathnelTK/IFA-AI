@@ -28,7 +28,7 @@ async function mockDraft(page: Page, id = projectId, initialState = 'Reviewing')
 }
 
 for (const [mode, action, apiMode] of [
-  ['manual', 'Start editing curriculum', 'Manual'], ['materials', 'Build curriculum from materials', 'Materials'], ['ai', 'Generate curriculum draft', 'Prompt']
+  ['manual', 'Start editing curriculum', 'Manual'], ['materials', 'Save draft and analyze sources', 'Materials'], ['ai', 'Generate curriculum draft', 'Prompt']
 ] as const) {
   test(`${mode} creates one draft and opens its real curriculum in place`, async ({ educatorPage: page }) => {
     await workspace(page);
@@ -78,7 +78,7 @@ for (const [mode, action, apiMode] of [
     await expect(page.getByRole('heading', { name: title })).toBeVisible();
     if (mode === 'manual') {
       await page.getByRole('button', { name: /Module 1: Introduction/ }).click();
-      await expect(page.getByLabel('Paragraph block content')).toHaveValue('Describe one skill your learner can demonstrate.');
+      await expect(page.getByLabel('Paragraph block content')).toHaveText('Describe one skill your learner can demonstrate.');
     }
     expect(requests).toHaveLength(1);
   });
@@ -89,6 +89,84 @@ test('a pending educator workspace is explained before any setup fields', async 
   await page.goto('/studio/create/manual');
   await expect(page.getByRole('link', { name: 'View educator verification' })).toHaveAttribute('href', '/apply/educator');
   await expect(page.getByLabel(/^Course title/i)).toHaveCount(0);
+});
+
+test('inline research attaches only a chosen result to its chosen module', async ({ educatorPage: page }) => {
+  await workspace(page);
+  await mockDraft(page);
+  let searches = 0;
+  const article = 'https://example.test/paper', unused = 'https://example.test/other';
+  await page.route('**/api/research?*', route => {
+    searches++;
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get('topic')).toBe('Source evaluation');
+    expect(params.has('courseId')).toBe(false);
+    return route.fulfill({ json: { sources: [
+      { title: 'Assigned paper', sourceType: 'Academic', url: article, snippet: 'Provider abstract', publishedYear: 2025 },
+      { title: 'Unused paper', sourceType: 'Academic', url: unused }
+    ] } });
+  });
+  const bodies: any[] = [];
+  await page.route('**/api/studio/courses', route => { bodies.push(route.request().postDataJSON()); return route.fulfill({ status: 201, json: { id: projectId, courseId, title } }); });
+  await page.goto('/studio/create/materials');
+  await page.getByLabel(/^Course title/i).fill(title);
+  await page.getByLabel(/^Websites, papers/).fill('https://example.test/intro');
+  await page.getByRole('button', { name: 'Add module', exact: true }).click();
+  await page.getByLabel('Module 2 title').fill('Reading lab');
+  await page.getByText('Find supporting sources (optional)', { exact: true }).click();
+  expect(searches).toBe(0);
+  await page.getByLabel('Research topic').fill('Source evaluation');
+  await page.getByRole('button', { name: 'Find sources', exact: true }).click();
+  await expect(page.getByText('Provider abstract')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Attach Assigned paper' })).toBeDisabled();
+  await page.getByLabel('Destination module').selectOption({ label: 'Reading lab' });
+  await expect(page.getByLabel(/^Websites, papers/).nth(1)).toHaveValue('');
+  await page.getByRole('button', { name: 'Attach Assigned paper' }).click();
+  await expect(page.getByLabel(/^Websites, papers/).nth(1)).toHaveValue(article);
+  await expect(page).toHaveURL(`${APP_ORIGIN}/studio/create/materials`);
+  await page.getByRole('button', { name: 'Save draft and analyze sources' }).click();
+  await expect(page).toHaveURL(`${APP_ORIGIN}/studio/create/materials?draft=${projectId}`);
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0].materialModules.map((m: any) => [m.title, m.sourceUrls])).toEqual([['Module 1', ['https://example.test/intro']], ['Reading lab', [article]]]);
+  expect(searches).toBe(1);
+});
+
+test('saved findings block the outline and publication is a separate decision', async ({ educatorPage: page }) => {
+  await workspace(page);
+  await mockDraft(page);
+  const sources = [
+    { id: 'old', title: 'Earlier policy', type: 'Website', url: 'https://example.test/earlier', status: 'Extracted', included: true, excerpt: 'Monthly review of logs.' },
+    { id: 'new', title: 'Current policy', type: 'Website', url: 'https://example.test/current', status: 'Extracted', included: true, excerpt: 'Weekly review of logs.' }
+  ];
+  let state = 'AwaitingSourceReview';
+  await page.route(`**/api/studio/courses/${projectId}/status`, route => route.fulfill({ json: {
+    id: projectId, courseId, title, mode: 'Materials', state, version: state === 'AwaitingSourceReview' ? 3 : 4, isPublished: false,
+    sourceReview: state === 'AwaitingSourceReview' ? { existingOutline: false, sources, conflicts: [{ id: 'conflict', kind: 'Conflict', explanation: 'The policies disagree on frequency.', sourceIds: ['old', 'new'], suggestedResolutions: ['Compare the dates.'] }] } : null,
+    outline: state === 'AwaitingApproval' ? [{ id: 'lab', moduleNumber: 1, title: 'Log review', summary: 'Use the current policy.', topics: ['Review frequency'], resources: [], sourceCount: 1 }] : null
+  } }));
+  const reviews: any[] = [];
+  await page.route(`**/api/studio/courses/${projectId}/material-review`, route => {
+    reviews.push(route.request().postDataJSON()); state = 'AwaitingApproval'; return route.fulfill({ status: 202, json: { state } });
+  });
+  await page.route(`**/api/studio/courses/${projectId}/approve`, route => { state = 'Reviewing'; return route.fulfill({ status: 202, json: { state } }); });
+  await page.goto(`/studio/create/materials?draft=${projectId}`);
+  await expect(page.getByText('The policies disagree on frequency.')).toBeVisible();
+  await page.getByText('Earlier policy · Website', { exact: true }).click();
+  await expect(page.getByText('Monthly review of logs.')).toBeVisible();
+  const build = page.getByRole('button', { name: 'Generate outline from reviewed sources' });
+  await expect(build).toBeDisabled();
+  await expect(page.getByRole('button', { name: /^Publish/ })).toHaveCount(0);
+  await page.getByLabel('Decision for finding 1').selectOption('Exclude');
+  await expect(build).toBeDisabled();
+  await page.getByLabel('Source to exclude').selectOption('old');
+  await build.click();
+  await expect(page.getByRole('heading', { name: 'Outline preview' })).toBeVisible();
+  expect(reviews).toEqual([{ version: 3, decisions: [{ conflictId: 'conflict', resolution: 'Exclude', excludeSourceId: 'old' }] }]);
+  await expect(page.getByText('Review frequency')).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Publish/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Approve outline and generate lessons' }).click();
+  await expect(page.getByRole('heading', { name: 'Ready for educator review' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Keep as draft and return to courses' })).toBeVisible();
 });
 
 test('course poster and open-draft action resolve the same course rather than the project ID', async ({ educatorPage: page }) => {
@@ -105,5 +183,22 @@ test('installation without unified authoring uses manual creation without a work
   await page.goto('/studio/create/manual');
   await expect(page.getByRole('heading', { name: 'Create Course Manually' })).toBeVisible();
   await expect(page.getByLabel(/Course Title/)).toBeEditable();
+  await expect(page.getByRole('button', { name: /Manual Setup|Template Library|AI Conversation/ })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Change creation method' })).toHaveAttribute('href', '/studio/create');
   await expect(page.getByText(/verified teaching workspace/)).toHaveCount(0);
+});
+
+test('dark Studio uses readable curriculum surfaces and stays out of learner research', async ({ educatorPage: page }) => {
+  await workspace(page);
+  await mockDraft(page);
+  await page.goto(`/studio/create/manual?draft=${projectId}`);
+  await expect(page.getByRole('button', { name: 'Publish course' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Toggle theme' }).click();
+  await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+  await expect(page.locator('.course-editor-shell')).toHaveCSS('background-color', 'rgb(23, 30, 25)');
+  await expect(page.getByRole('link', { name: 'Research', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Publish Paid/ })).toHaveCount(0);
+  await page.getByRole('button', { name: /Find a Studio page/ }).click();
+  await page.getByPlaceholder('Find a Studio page...').fill('research');
+  await expect(page.getByText(/No results for/)).toBeVisible();
 });

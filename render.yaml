@@ -29,7 +29,7 @@ services:
       - key: DB_INITIALIZATION_MODE
         value: none
       - key: DEMO_DATA_ENABLED
-        value: "true"
+        value: "false"
       - key: AI_DEFAULT_PROVIDER
         value: Groq
 

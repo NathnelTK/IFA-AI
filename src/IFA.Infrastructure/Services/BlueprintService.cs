@@ -39,9 +39,20 @@ namespace IFA.Infrastructure.Services
 
         public async Task<CourseBlueprint> GenerateAsync(EducatorProject project, CancellationToken ct = default)
         {
+            var document = await ProposeAsync(project, ct);
+            var blueprint = await StageAsync(_context, project.Id, document, ct);
+            await _context.SaveChangesAsync(ct);
+            return blueprint;
+        }
+
+        public async Task<CourseBlueprintDocument> ProposeAsync(EducatorProject project, CancellationToken ct = default)
+        {
             ct.ThrowIfCancellationRequested();
+            var reviews = await _context.SourceConflicts.AsNoTracking().Where(c => c.ProjectId == project.Id).ToListAsync(ct);
+            if (reviews.Any(c => !c.ResolvedAt.HasValue))
+                throw new InvalidOperationException("Review every source finding before building an outline.");
             var sources = SourceAnalysisService.GetAcceptedSources(project.Sources);
-            var digest = SourceAnalysisService.BuildDigest(sources);
+            var digest = SourceAnalysisService.BuildDigest(sources) + StudioMaterials.ReviewGuidance(reviews, sources);
             var userPrompt =
                 $"Project title: {project.Title}\n" +
                 $"Project description: {project.Description}\n\n" +
@@ -65,27 +76,19 @@ namespace IFA.Infrastructure.Services
                 throw new AiUnavailableException("AI did not produce a valid source-grounded blueprint. No blueprint was saved. Retry or create the course manually.");
             }
 
-            // Replace any previous blueprint for this project.
-            var existing = await _context.CourseBlueprints
-                .FirstOrDefaultAsync(b => b.ProjectId == project.Id, ct);
-            if (existing != null)
-            {
-                existing.Json = JsonSerializer.Serialize(document, JsonOptions);
-                existing.CreatedAt = DateTime.UtcNow;
-                existing.ApprovedAt = null;
-                await _context.SaveChangesAsync(ct);
-                return existing;
-            }
+            return document;
+        }
 
-            var blueprint = new CourseBlueprint
-            {
-                Id = Guid.NewGuid(),
-                ProjectId = project.Id,
-                Json = JsonSerializer.Serialize(document, JsonOptions),
-                CreatedAt = DateTime.UtcNow
-            };
-            _context.Add(blueprint);
-            await _context.SaveChangesAsync(ct);
+        internal static async Task<CourseBlueprint> StageAsync(IApplicationDbContext db, Guid projectId, CourseBlueprintDocument document, CancellationToken ct)
+        {
+            if (await db.SourceConflicts.AnyAsync(c => c.ProjectId == projectId && c.ResolvedAt == null, ct))
+                throw new InvalidOperationException("New source findings must be reviewed before saving the outline.");
+            var existing = await db.CourseBlueprints.SingleOrDefaultAsync(b => b.ProjectId == projectId, ct);
+            var blueprint = existing ?? new CourseBlueprint { ProjectId = projectId };
+            blueprint.Json = JsonSerializer.Serialize(document, JsonOptions);
+            blueprint.CreatedAt = DateTime.UtcNow;
+            blueprint.ApprovedAt = null;
+            if (existing == null) db.Add(blueprint);
             return blueprint;
         }
 

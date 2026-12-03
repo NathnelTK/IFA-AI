@@ -29,7 +29,7 @@ test.describe('frontend smoke', () => {
 	test('registration validates fields live and offers educator onboarding', async ({ anonymousPage }) => {
 		await anonymousPage.goto('/register');
 		await anonymousPage.getByText('Teach', { exact: true }).click();
-		await expect(anonymousPage.getByText(/focused verification step/)).toBeVisible();
+		await expect(anonymousPage.getByText(/Choose a solo or organization workspace after sign-up/)).toBeVisible();
 
 		const name = anonymousPage.getByLabel('Full name');
 		await name.focus();

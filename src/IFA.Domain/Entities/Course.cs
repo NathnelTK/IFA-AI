@@ -29,6 +29,7 @@ namespace IFA.Domain.Entities
         public bool RequirePassingQuizzes { get; set; } = true;
         public bool CourseAssistantEnabled { get; set; } = true;
         public bool AwardsCertificate { get; set; } = true;
+        public bool ContentProtectionEnabled { get; set; }
         public string CompletionRule { get; set; } = "Complete every required lesson and pass required assessments.";
         public int? EnrollmentLimit { get; set; }
         public DateTime? EnrollmentOpensAt { get; set; }

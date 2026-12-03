@@ -8,14 +8,14 @@
 4. Deploy API, worker, ClamAV, and frontend with all new feature flags disabled.
 5. Confirm `/api/health`, `/api/health/live`, worker logs, and the operations queue view.
 6. Enable features in this dependency order: `OpaqueSessions`, `Workspaces`, `UnifiedAuthoring`, `AssetUploads`, `ImmutableReleases`, `PublicPresence`, then independent product flags.
-7. Enable `CustomDomains`, `Certificates`, and `Offers` only after their external dependencies pass production smoke checks.
+7. Leave `CustomDomains` disabled for the MVP. `Certificates` and `Offers` require their own external dependency smoke checks.
 
 The API and long-running worker never run migrations during normal startup. Only the pre-deploy command owns DDL, guarded by a PostgreSQL advisory lock.
 
 ## Required Secrets
 
 - API: database runtime credential, JWT legacy-exchange key, BFF HMAC key, auth data-protection key, context pepper, Chapa credentials when offers are enabled, R2 credentials when uploads are enabled.
-- Worker: database runtime credential, auth data-protection key, AI provider credentials, R2 credentials, email provider key, Vercel domain token, optional OCR key.
+- Worker: database runtime credential, auth data-protection key, AI provider credentials, R2 credentials, email provider key, optional OCR key. The MVP does not need a domain provisioning token.
 - Frontend/BFF: private API origin and BFF HMAC key. Only `PUBLIC_*` values may reach browser bundles.
 
 Never reuse the JWT key, BFF HMAC key, data-protection key, or context pepper.
@@ -59,7 +59,7 @@ All operations endpoints require `PlatformAdmin` plus an MFA-authenticated sessi
 
 ## Custom Domain Incident
 
-1. Set the domain record to disabled or disable `Features__CustomDomains`.
+1. Keep `Features__CustomDomains=false` on API and worker. This blocks custom host resolution, domain registration, external-site registration/redirect, custom-host authentication, and verification polling without deleting records.
 2. Preserve the workspace slug route as the fallback.
 3. Check TXT ownership, exact CNAME target, Vercel project registration, and certificate status.
 4. Never wildcard an unverified hostname and never use external sites as authentication or payment-return origins.

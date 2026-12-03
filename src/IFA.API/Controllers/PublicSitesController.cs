@@ -29,7 +29,7 @@ namespace IFA.API.Controllers
             [FromQuery] string path = "/",
             CancellationToken cancellationToken = default)
         {
-            if (!_features.PublicPresence) return NotFound();
+            if (!_features.PublicPresence || !_features.CustomDomains) return NotFound();
             var normalizedHost = SiteManagementController.NormalizeHost(host);
             if (normalizedHost == null) return NotFound();
             var domain = await _db.CustomDomains.SingleOrDefaultAsync(candidate =>
@@ -38,8 +38,8 @@ namespace IFA.API.Controllers
                 && candidate.DisabledAt == null,
                 cancellationToken);
             if (domain == null) return NotFound();
-            var site = await _db.OrganizationSites.SingleOrDefaultAsync(candidate =>
-                candidate.WorkspaceId == domain.WorkspaceId && candidate.IsPublished,
+            var site = await PublishedOrganizations.SingleOrDefaultAsync(candidate =>
+                candidate.WorkspaceId == domain.WorkspaceId,
                 cancellationToken);
             if (site == null) return NotFound();
             var pageType = PathToPage(path);
@@ -94,8 +94,8 @@ namespace IFA.API.Controllers
         {
             if (!_features.PublicPresence) return NotFound();
             var normalized = slug.Trim().ToLowerInvariant();
-            var site = await _db.OrganizationSites.SingleOrDefaultAsync(candidate =>
-                candidate.Slug == normalized && candidate.IsPublished,
+            var site = await PublishedOrganizations.SingleOrDefaultAsync(candidate =>
+                candidate.Slug == normalized,
                 cancellationToken);
             if (site == null)
             {
@@ -103,7 +103,7 @@ namespace IFA.API.Controllers
                     candidate.TargetType == "Organization" && candidate.Slug == normalized && candidate.RetiredAt == null,
                     cancellationToken);
                 if (alias == null) return NotFound();
-                var current = await _db.OrganizationSites.SingleOrDefaultAsync(candidate => candidate.Id == alias.TargetId && candidate.IsPublished, cancellationToken);
+                var current = await PublishedOrganizations.SingleOrDefaultAsync(candidate => candidate.Id == alias.TargetId, cancellationToken);
                 return current == null ? NotFound() : RedirectPermanent($"/org/{current.Slug}/{page ?? string.Empty}".TrimEnd('/'));
             }
             var pageType = PathToPage(page == null ? "/" : $"/{page}");
@@ -115,9 +115,9 @@ namespace IFA.API.Controllers
         [HttpGet("organizations/{slug}/external")]
         public async Task<IActionResult> RedirectToExternalWebsite(string slug, CancellationToken cancellationToken)
         {
-            if (!_features.PublicPresence) return NotFound();
-            var workspaceId = await _db.OrganizationSites
-                .Where(site => site.Slug == slug.ToLower() && site.IsPublished)
+            if (!_features.PublicPresence || !_features.CustomDomains) return NotFound();
+            var workspaceId = await PublishedOrganizations
+                .Where(site => site.Slug == slug.ToLower())
                 .Select(site => (Guid?)site.WorkspaceId)
                 .SingleOrDefaultAsync(cancellationToken);
             if (!workspaceId.HasValue) return NotFound();
@@ -131,8 +131,8 @@ namespace IFA.API.Controllers
         public async Task<IActionResult> GetIntegrationLinks(string slug, CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            var site = await _db.OrganizationSites.SingleOrDefaultAsync(candidate =>
-                candidate.Slug == slug.ToLower() && candidate.IsPublished,
+            var site = await PublishedOrganizations.SingleOrDefaultAsync(candidate =>
+                candidate.Slug == slug.ToLower(),
                 cancellationToken);
             if (site == null) return NotFound();
             var courses = await PublicCoursesAsync(site.WorkspaceId, cancellationToken);
@@ -149,6 +149,10 @@ namespace IFA.API.Controllers
             });
         }
 
+        private IQueryable<OrganizationSite> PublishedOrganizations => _db.OrganizationSites.Where(site => site.IsPublished
+            && _db.EducatorWorkspaces.Any(workspace => workspace.Id == site.WorkspaceId && workspace.Type == EducatorWorkspaceType.Organization
+                && workspace.Status == EducatorWorkspaceStatus.Verified));
+
         private async Task<IActionResult> OrganizationPageResultAsync(
             OrganizationSite site,
             OrganizationPageType pageType,
@@ -163,10 +167,24 @@ namespace IFA.API.Controllers
             var navigation = await _db.OrganizationSitePages
                 .Where(candidate => candidate.OrganizationSiteId == site.Id && candidate.IsVisible)
                 .OrderBy(candidate => candidate.NavigationOrder)
+                .ThenBy(candidate => candidate.PageType)
                 .Select(candidate => new { pageType = candidate.PageType.ToString(), candidate.Title })
                 .ToListAsync(cancellationToken);
             var courses = pageType is OrganizationPageType.Home or OrganizationPageType.Courses
                 ? await PublicCoursesAsync(site.WorkspaceId, cancellationToken)
+                : [];
+            var instructors = pageType == OrganizationPageType.Instructors
+                ? await (from profile in _db.WorkspaceInstructorProfiles
+                         join member in _db.WorkspaceMemberships on profile.MembershipId equals member.Id
+                         join account in _db.Learners on member.AccountId equals account.Id
+                         where member.WorkspaceId == site.WorkspaceId && profile.IsVisible && account.DisabledAt == null
+                             && member.State == WorkspaceMembershipState.Active && member.RevokedAt == null && member.SuspendedAt == null
+                             && (member.Role == WorkspaceMembershipRole.Instructor || _db.CourseInstructorAssignments.Any(assignment =>
+                                 assignment.MembershipId == member.Id && assignment.IsActive && _db.Courses.Any(course =>
+                                     course.Id == assignment.CourseId && course.WorkspaceId == site.WorkspaceId && course.IsPublished
+                                     && course.IsPublic && !course.IsArchived && course.Visibility == "Public" && course.ActiveReleaseId != null)))
+                         orderby profile.DisplayName, profile.Id
+                         select new { profile.DisplayName, profile.Title, profile.Bio }).ToListAsync(cancellationToken)
                 : [];
             return Ok(new
             {
@@ -184,7 +202,8 @@ namespace IFA.API.Controllers
                     page.Title,
                     schema = Json(page.SchemaJson)
                 },
-                courses
+                courses,
+                instructors
             });
         }
 

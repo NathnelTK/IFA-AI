@@ -132,7 +132,7 @@ namespace IFA.Infrastructure.Services
             }
             var plaintext = new byte[envelope.Length - 29];
             using var aes = new AesGcm(_key, 16);
-            aes.Decrypt(envelope.AsSpan(1, 12), envelope.AsSpan(13, 16), envelope.AsSpan(29), plaintext);
+            aes.Decrypt(envelope.AsSpan(1, 12), envelope.AsSpan(29), envelope.AsSpan(13, 16), plaintext);
             return Encoding.UTF8.GetString(plaintext);
         }
 

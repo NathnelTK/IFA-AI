@@ -166,22 +166,40 @@ namespace IFA.API.Controllers
             var accountId = await GetCurrentLearnerIdAsync(_db);
             var project = await _db.AuthoringProjects.AsNoTracking().Join(_db.Courses,
                     draft => draft.CourseId, course => course.Id,
-                    (draft, course) => new { draft.Id, draft.CourseId, course.Title, draft.State, draft.FailureDetail, draft.Version })
+                    (draft, course) => new { draft.Id, draft.CourseId, draft.LegacyEducatorProjectId, course.Title, course.IsPublished, draft.Mode, draft.State, draft.FailureDetail, draft.Version })
                 .SingleOrDefaultAsync(item => item.Id == id || item.CourseId == id, cancellationToken);
             if (project == null) return NotFound();
             if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
-            return Ok(new { project.Id, project.CourseId, project.Title, State = project.State.ToString(), project.FailureDetail, project.Version });
+            var material = project.Mode == AuthoringMode.Materials;
+            var legacyId = project.LegacyEducatorProjectId ?? project.Id;
+            object? sourceReview = null, outline = null;
+            if (material && !project.IsPublished && (project.State == AuthoringProjectState.AwaitingSourceReview ||
+                (project.State is AuthoringProjectState.AwaitingApproval or AuthoringProjectState.Reviewing or AuthoringProjectState.Failed or AuthoringProjectState.Published
+                    && await _db.SourceConflicts.AnyAsync(c => c.ProjectId == legacyId && c.ResolvedAt == null, cancellationToken)
+                    && await _db.AuthoringJobs.AnyAsync(j => j.AuthoringProjectId == project.Id && j.Kind == "AnalyzeSources" && j.State == AuthoringJobState.Succeeded, cancellationToken))))
+                sourceReview = await MaterialReviewAsync(project.Id, legacyId, await _db.Modules.AnyAsync(m => m.CourseId == project.CourseId, cancellationToken), cancellationToken);
+            if (sourceReview == null && project.State == AuthoringProjectState.AwaitingApproval)
+            {
+                var plan = material ? (await StudioMaterials.SavedPlanAsync(_db, project.Id, cancellationToken)).ToDictionary(item => item.ModuleId) : [];
+                var modules = await _db.Modules.Where(m => m.CourseId == project.CourseId).OrderBy(m => m.ModuleNumber)
+                    .Select(m => new { m.Id, m.ModuleNumber, m.Title, m.Summary, lessons = m.Lessons.OrderBy(l => l.LessonNumber).Select(l => l.Title).ToList() }).ToListAsync(cancellationToken);
+                outline = modules.Select(m => new { m.Id, m.ModuleNumber, m.Title, m.Summary,
+                    topics = plan.GetValueOrDefault(m.Id)?.Topics ?? [], resources = m.lessons, sourceCount = plan.GetValueOrDefault(m.Id)?.SourceIds.Length });
+            }
+            return Ok(new { project.Id, project.CourseId, project.Title, project.IsPublished, mode = project.Mode.ToString(), state = project.State.ToString(), project.FailureDetail, project.Version, sourceReview, outline });
         }
 
         [HttpPost]
         [EnableRateLimiting("generation")]
-        public async Task<IActionResult> Create(
+        public Task<IActionResult> Create(
             [FromBody] CreateDraftRequest request,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken) => CreateAsync(request, false, cancellationToken);
+
+        private async Task<IActionResult> CreateAsync(CreateDraftRequest request, bool privateEarlyAccess, CancellationToken cancellationToken)
         {
             if (!_features.UnifiedAuthoring) return NotFound();
             var accountId = await GetCurrentLearnerIdAsync(_db);
-            if (!await _authorization.HasAccountRoleAsync(accountId, AccountRoleKind.Educator, cancellationToken))
+            if (!privateEarlyAccess && !await _authorization.HasAccountRoleAsync(accountId, AccountRoleKind.Educator, cancellationToken))
             {
                 return Forbid();
             }
@@ -231,10 +249,16 @@ namespace IFA.API.Controllers
                 return BadRequest(new { message = "Select either an uploaded cover or an external cover URL." });
             if (request.ClientRequestId == Guid.Empty) return BadRequest(new { message = "Invalid create request ID." });
 
+            await using var transaction = await CourseAccess.BeginMutationAsync(_db, cancellationToken);
             Guid? workspaceId;
             try
             {
-                workspaceId = await _workspaces.ResolveForCreationAsync(accountId, request.WorkspaceId, cancellationToken);
+                if (privateEarlyAccess)
+                {
+                    workspaceId = await EarlyAccessDrafts.Workspaces(_db, accountId).Select(w => (Guid?)w.Id).SingleOrDefaultAsync(cancellationToken);
+                    if (!workspaceId.HasValue) return Forbid();
+                }
+                else workspaceId = await _workspaces.ResolveForCreationAsync(accountId, request.WorkspaceId, cancellationToken);
             }
             catch (InvalidOperationException ex)
             {
@@ -245,7 +269,6 @@ namespace IFA.API.Controllers
                 return Conflict(new { message = "Unified authoring requires an active workspace." });
             }
 
-            await using var transaction = await CourseAccess.BeginMutationAsync(_db, cancellationToken);
             string? creationFingerprint = null;
             if (request.ClientRequestId is Guid clientRequestId)
             {
@@ -293,6 +316,7 @@ namespace IFA.API.Controllers
                     || coverUri.Scheme is not ("http" or "https")
                     || !string.IsNullOrEmpty(coverUri.UserInfo)))
                 return BadRequest(new { message = "Cover image URL must be a public HTTP or HTTPS URL." });
+            if (request.IsPaid && !_features.Payments) return Conflict(new { message = "Paid courses are not available in early access." });
             if (request.IsPaid && request.PriceAmount <= 0) return BadRequest(new { message = "Paid courses require a positive price." });
             if (objectives.Count == 0 && template != null) objectives = template.LearningObjectives.ToList();
             var course = new Course
@@ -544,6 +568,8 @@ namespace IFA.API.Controllers
             if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
             var course = await _db.Courses.SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
             if (course.IsPublished) return Conflict(new { message = "Unpublish the course before archiving it." });
+            if (project.Mode == AuthoringMode.Materials && project.State is not (AuthoringProjectState.Reviewing or AuthoringProjectState.PublishReady or AuthoringProjectState.Published or AuthoringProjectState.Failed))
+                return Conflict(new { message = "Finish material review and generation before archiving this draft." });
             course.IsArchived = true;
             course.ArchivedAt = UtcNow();
             project.State = AuthoringProjectState.Archived;
@@ -562,9 +588,10 @@ namespace IFA.API.Controllers
             var project = await _db.AuthoringProjects.SingleAsync(candidate => candidate.Id == projectId.Value, cancellationToken);
             if (!await _authorization.CanManageCourseAsync(accountId, project.CourseId, cancellationToken)) return Forbid();
             var course = await _db.Courses.SingleAsync(candidate => candidate.Id == project.CourseId, cancellationToken);
+            if (!course.IsArchived || project.State != AuthoringProjectState.Archived) return Conflict(new { message = "Only an archived draft can be restored." });
             course.IsArchived = false;
             course.ArchivedAt = null;
-            project.State = AuthoringProjectState.Reviewing;
+            project.State = project.Mode == AuthoringMode.Materials && project.FailureCode != null ? AuthoringProjectState.Failed : AuthoringProjectState.Reviewing;
             project.UpdatedAt = UtcNow();
             project.Version++;
             await _db.SaveChangesAsync(cancellationToken);
@@ -585,6 +612,9 @@ namespace IFA.API.Controllers
             {
                 return Conflict(new { message = "This draft is not awaiting generation approval." });
             }
+            if (project.Mode == AuthoringMode.Materials && (project.State != AuthoringProjectState.AwaitingApproval ||
+                await _db.SourceConflicts.AnyAsync(c => c.ProjectId == (project.LegacyEducatorProjectId ?? project.Id) && c.ResolvedAt == null, cancellationToken)))
+                return Conflict(new { message = "Finish source review and preview the material outline before approving generation." });
             var course = await _db.Courses
                 .Include(candidate => candidate.Modules)
                 .ThenInclude(module => module.Lessons)
@@ -596,7 +626,12 @@ namespace IFA.API.Controllers
             // Material-only modules already have playable/downloadable lessons. Never append
             // generated content to those (or overwrite educator edits in a mixed draft).
             if (project.Mode == AuthoringMode.Materials)
+            {
                 modules = modules.Where(module => !module.Lessons.Any() && !module.Quizzes.Any()).ToList();
+                var plan = await StudioMaterials.SavedPlanAsync(_db, project.Id, cancellationToken);
+                if (modules.Any(module => !plan.Any(item => item.ModuleId == module.Id && item.SourceIds.Length != 0)))
+                    return Conflict(new { message = "Every generated module needs assigned, reviewed source material. Write unassigned modules manually." });
+            }
             if (modules.Count == 0 || modules.Any(module => module.Lessons.Any() || module.Quizzes.Any()))
             {
                 project.State = AuthoringProjectState.Reviewing;
@@ -715,13 +750,19 @@ namespace IFA.API.Controllers
                 .OrderByDescending(candidate => candidate.UpdatedAt)
                 .FirstOrDefaultAsync(cancellationToken);
             if (job == null) return Conflict(new { message = "There is no failed authoring job to retry." });
+            if (project.Mode == AuthoringMode.Materials && job.Kind != "AnalyzeSources" && await _db.SourceConflicts.AnyAsync(c =>
+                    c.ProjectId == (project.LegacyEducatorProjectId ?? project.Id) && c.ResolvedAt == null, cancellationToken))
+                return Conflict(new { message = "Review outstanding source findings before retrying generation." });
             var now = UtcNow();
             job.State = AuthoringJobState.Queued;
             job.AttemptCount = 0;
-            if (job.Kind == "AnalyzeSources")
+            if (job.Kind is "AnalyzeSources" or StudioMaterials.OutlineJob)
             {
                 if (await _db.Modules.AnyAsync(module => module.CourseId == project.CourseId, cancellationToken))
                     return Conflict(new { message = "The course already has an outline; no edits were overwritten." });
+            }
+            if (job.Kind == "AnalyzeSources")
+            {
                 var assetIds = _db.AuthoringSources.Where(source => source.AuthoringProjectId == project.Id && source.AssetId.HasValue)
                     .Select(source => source.AssetId!.Value);
                 foreach (var asset in await _db.Assets.Where(asset => assetIds.Contains(asset.Id) && asset.WorkspaceId == project.WorkspaceId
@@ -748,10 +789,11 @@ namespace IFA.API.Controllers
             job.ErrorDetail = null;
             job.CompletedAt = null;
             job.UpdatedAt = now;
+            job.ActorAccountId = accountId;
             job.LeaseOwner = null;
             job.LeaseToken = null;
             job.LeaseExpiresAt = null;
-            project.State = job.Kind == "AnalyzeSources" ? AuthoringProjectState.Analyzing : AuthoringProjectState.Generating;
+            project.State = job.Kind switch { "AnalyzeSources" => AuthoringProjectState.Analyzing, StudioMaterials.OutlineJob => AuthoringProjectState.BuildingOutline, _ => AuthoringProjectState.Generating };
             project.FailureCode = null;
             project.FailureDetail = null;
             project.UpdatedAt = now;
@@ -822,6 +864,8 @@ namespace IFA.API.Controllers
             }
 
             if (project.Mode != AuthoringMode.Materials || project.State is not (AuthoringProjectState.Draft or AuthoringProjectState.Failed)
+                || await _db.AuthoringJobs.AnyAsync(job => job.AuthoringProjectId == project.Id && job.Kind == "AnalyzeSources" && job.State == AuthoringJobState.Succeeded, cancellationToken)
+                || await _db.SourceConflicts.AnyAsync(c => c.ProjectId == (project.LegacyEducatorProjectId ?? project.Id), cancellationToken)
                 || await _db.Modules.AnyAsync(module => module.CourseId == project.CourseId, cancellationToken))
                 return Conflict(new { message = "Sources cannot be changed after analysis starts or an outline is created." });
             if (await _db.AuthoringSources.CountAsync(source => source.AuthoringProjectId == project.Id, cancellationToken) >= 20)

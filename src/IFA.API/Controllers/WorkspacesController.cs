@@ -1,15 +1,19 @@
 using System.ComponentModel.DataAnnotations;
+using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using IFA.Application.Common.Interfaces;
 using IFA.Domain.Entities;
+using IFA.Infrastructure.Configuration;
 using IFA.Infrastructure.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace IFA.API.Controllers
 {
@@ -22,17 +26,20 @@ namespace IFA.API.Controllers
         private readonly IPlatformAuthorizationService _authorization;
         private readonly TimeProvider _timeProvider;
         private readonly IApplicationSecretProtector _protector;
+        private readonly IReadOnlyList<EducatorPreapproval> _preapprovals;
 
         public WorkspacesController(
             IApplicationDbContext db,
             IPlatformAuthorizationService authorization,
             TimeProvider timeProvider,
-            IApplicationSecretProtector protector)
+            IApplicationSecretProtector protector,
+            IOptions<AuthOptions> auth)
         {
             _db = db;
             _authorization = authorization;
             _timeProvider = timeProvider;
             _protector = protector;
+            _preapprovals = auth.Value.PreapprovedEducators;
         }
 
         public sealed class CreateApplicationRequest
@@ -101,13 +108,71 @@ namespace IFA.API.Controllers
         }
 
         [HttpPost("applications/individual")]
-        public async Task<IActionResult> CreateIndividualApplication(
+        public Task<IActionResult> CreateIndividualApplication(
             [FromBody] CreateApplicationRequest request,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken) => CreateApplicationAsync(EducatorWorkspaceType.Individual, request, false, cancellationToken);
+
+        [System.Text.Json.Serialization.JsonUnmappedMemberHandling(System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow)]
+        public sealed class OnboardRequest
+        {
+            [Required, RegularExpression("^(Individual|Organization)$")] public string Type { get; set; } = string.Empty;
+            [StringLength(160)] public string? DisplayName { get; set; }
+        }
+
+        [HttpPost("applications/onboard")]
+        [EnableRateLimiting("auth-sensitive")]
+        public Task<IActionResult> Onboard([FromBody] OnboardRequest request, [FromServices] IOptions<FeatureOptions> features, CancellationToken cancellationToken)
+        {
+            if (!features.Value.Workspaces || !features.Value.UnifiedAuthoring) return Task.FromResult<IActionResult>(NotFound());
+            if (request.Type is not ("Individual" or "Organization")) return Task.FromResult<IActionResult>(BadRequest());
+            return CreateApplicationAsync(Enum.Parse<EducatorWorkspaceType>(request.Type),
+                new CreateApplicationRequest { DisplayName = request.DisplayName ?? string.Empty }, true, cancellationToken);
+        }
+
+        private async Task<IActionResult> CreateApplicationAsync(EducatorWorkspaceType type, CreateApplicationRequest request, bool onboarding, CancellationToken cancellationToken)
         {
             var accountId = await GetCurrentLearnerIdAsync(_db);
+            await using var transaction = await CourseAccess.BeginMutationAsync(_db, cancellationToken);
             var account = await _db.Learners.SingleAsync(candidate => candidate.Id == accountId, cancellationToken);
-            var alreadyExists = await _db.WorkspaceMemberships
+            if (account.DisabledAt.HasValue) return Forbid();
+            AuthSession? approvedSession = null;
+            string? approvalKey = null;
+            if (onboarding)
+            {
+                if (!account.EducatorOnboardingPending || account.EarlyAccessWorkspaceId.HasValue || !account.EmailVerifiedAt.HasValue
+                    || account.RegistrationIntent != "Educator" || account.Role != "Learner"
+                    || await _db.AccountRoleGrants.AnyAsync(g => g.AccountId == accountId && (g.Role != AccountRoleKind.Learner || !g.IsActive || g.RevokedAt != null), cancellationToken)
+                    || await _db.WorkspaceMemberships.AnyAsync(m => m.AccountId == accountId, cancellationToken)
+                    || await _db.EducatorWorkspaces.AnyAsync(w => w.CreatedByAccountId == accountId, cancellationToken)
+                    || await _db.EducatorApplications.AnyAsync(a => a.ApplicantAccountId == accountId, cancellationToken)) return Forbid();
+                // A configured decision is approval for one specific new workspace, not evidence that
+                // an email's domain owns an organization. Historical synthetic email stamps do not qualify.
+                var matches = _preapprovals.Where(a => a.WorkspaceType == type.ToString()
+                    && !string.IsNullOrWhiteSpace(a.Email) && a.Email.IndexOfAny(['*', '?']) < 0
+                    && string.Equals(a.Email.Trim(), account.Email, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                if (matches.Length == 1 && (account.GoogleSubject != null || account.EmailVerifiedAt > account.CreatedAt)
+                    && await _db.AccountRoleGrants.AnyAsync(g => g.AccountId == accountId && g.Role == AccountRoleKind.Learner && g.IsActive && g.RevokedAt == null, cancellationToken)
+                    && Guid.TryParse(User.FindFirstValue("session_id"), out var sessionId))
+                {
+                    var approvedName = matches[0].OrganizationName?.Trim();
+                    if (type == EducatorWorkspaceType.Organization && approvedName is { Length: > 0 and <= 160 }
+                        && string.IsNullOrWhiteSpace(request.DisplayName)) request.DisplayName = approvedName;
+                    var correctWorkspace = type == EducatorWorkspaceType.Individual || (approvedName is { Length: > 0 and <= 160 }
+                        && string.Equals(approvedName, request.DisplayName.Trim(), StringComparison.Ordinal)
+                        && !await _db.EducatorWorkspaces.AnyAsync(w => w.Type == EducatorWorkspaceType.Organization
+                            && w.Name.Trim().ToLower() == approvedName.ToLower(), cancellationToken));
+                    approvalKey = "educator-preapproval:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(account.Email.Trim().ToLowerInvariant())));
+                    var nowUtc = UtcNow();
+                    if (correctWorkspace && !await _db.AuditEvents.AnyAsync(a => a.CausationId == approvalKey, cancellationToken))
+                        approvedSession = await _db.AuthSessions.SingleOrDefaultAsync(s => s.Id == sessionId && s.AccountId == accountId
+                            && s.SiteScope == AuthSiteScope.App && s.RevokedAt == null && s.ExpiresAt > nowUtc
+                            && s.AuthorizationVersionSnapshot == account.AuthorizationVersion, cancellationToken);
+                }
+                if (string.IsNullOrWhiteSpace(request.DisplayName)) request.DisplayName = type == EducatorWorkspaceType.Individual
+                    ? account.Name : $"{account.Name[..Math.Min(account.Name.Length, 146)]}'s workspace";
+            }
+            if (string.IsNullOrWhiteSpace(request.DisplayName)) return BadRequest(new { message = "Workspace name is required." });
+            var alreadyExists = type == EducatorWorkspaceType.Individual && await _db.WorkspaceMemberships
                 .Where(membership => membership.AccountId == accountId
                     && membership.State != WorkspaceMembershipState.Revoked)
                 .Join(_db.EducatorWorkspaces,
@@ -127,7 +192,7 @@ namespace IFA.API.Controllers
             var now = UtcNow();
             var workspace = new EducatorWorkspace
             {
-                Type = EducatorWorkspaceType.Individual,
+                Type = type,
                 Status = EducatorWorkspaceStatus.Draft,
                 Name = request.DisplayName.Trim(),
                 CreatedByAccountId = accountId,
@@ -165,18 +230,35 @@ namespace IFA.API.Controllers
             _db.Add(profile);
             _db.Add(application);
             account.RegistrationIntent = "Educator";
-            account.AuthorizationVersion++;
+            account.EducatorOnboardingPending = false;
+            if (approvedSession != null)
+            {
+                workspace.Status = EducatorWorkspaceStatus.Verified;
+                application.Status = "Approved";
+                application.DecidedAt = now;
+                application.DecisionReason = "Advance approval by deployment administrator for this new workspace.";
+                account.Role = "Educator";
+                _db.Add(new AccountRoleGrant { AccountId = accountId, Role = AccountRoleKind.Educator, GrantedAt = now, Reason = application.DecisionReason });
+                // Roles are read live for opaque sessions. Invalidate older sessions, keeping only the
+                // authenticated session that redeemed this single-use approval on its original host.
+                approvedSession.AuthorizationVersionSnapshot = ++account.AuthorizationVersion;
+            }
+            else if (onboarding) account.EarlyAccessWorkspaceId = workspace.Id;
+            else account.AuthorizationVersion++;
             _db.Add(new AuditEvent
             {
                 ActorLearnerId = accountId,
-                Action = "educator_application.created",
+                Action = approvedSession != null ? "educator_application.preapproved" : onboarding ? "educator_workspace.private_drafts_started" : "educator_application.created",
                 ResourceType = nameof(EducatorApplication),
                 ResourceId = application.Id.ToString(),
-                Outcome = "Draft",
+                Outcome = application.Status,
+                CausationId = approvedSession == null ? null : approvalKey,
+                MetadataJson = approvedSession == null ? "{}" : JsonSerializer.Serialize(new { source = "Auth:PreapprovedEducators", workspaceId = workspace.Id, workspaceType = type.ToString() }),
                 CorrelationId = HttpContext.TraceIdentifier,
                 OccurredAt = now
             });
             await _db.SaveChangesAsync(cancellationToken);
+            if (transaction != null) await transaction.CommitAsync(cancellationToken);
             return CreatedAtAction(nameof(GetApplication), new { id = application.Id }, new
             {
                 application.Id,
@@ -223,83 +305,28 @@ namespace IFA.API.Controllers
                         candidate.DecisionReason,
                         workspaceId = workspace.Id,
                         workspace.Name,
-                        workspace.Type
+                         Type = workspace.Type.ToString()
                     })
                 .FirstOrDefaultAsync(cancellationToken);
             return application == null ? NoContent() : Ok(application);
         }
 
         [HttpPost("applications/organization")]
-        public async Task<IActionResult> CreateOrganizationApplication(
+        public Task<IActionResult> CreateOrganizationApplication(
             [FromBody] CreateApplicationRequest request,
-            CancellationToken cancellationToken)
-        {
-            var accountId = await GetCurrentLearnerIdAsync(_db);
-            var account = await _db.Learners.SingleAsync(candidate => candidate.Id == accountId, cancellationToken);
-            if (!ValidJsonArray(request.EvidenceJson))
-            {
-                return BadRequest(new { message = "Evidence must be a JSON array." });
-            }
-            if (string.IsNullOrWhiteSpace(request.DisplayName))
-            {
-                return BadRequest(new { message = "Organization name is required." });
-            }
+            CancellationToken cancellationToken) => CreateApplicationAsync(EducatorWorkspaceType.Organization, request, false, cancellationToken);
 
-            var now = UtcNow();
-            var workspace = new EducatorWorkspace
-            {
-                Type = EducatorWorkspaceType.Organization,
-                Status = EducatorWorkspaceStatus.Draft,
-                Name = request.DisplayName.Trim(),
-                CreatedByAccountId = accountId,
-                CreatedAt = now,
-                UpdatedAt = now
-            };
-            workspace.Slug = Slug(request.DisplayName, workspace.Id);
-            var membership = new WorkspaceMembership
-            {
-                WorkspaceId = workspace.Id,
-                AccountId = accountId,
-                Role = WorkspaceMembershipRole.Owner,
-                State = WorkspaceMembershipState.Active,
-                CreatedAt = now,
-                AcceptedAt = now
-            };
-            var application = new EducatorApplication
-            {
-                WorkspaceId = workspace.Id,
-                ApplicantAccountId = accountId,
-                Status = "Draft",
-                EvidenceJson = request.EvidenceJson,
-                CreatedAt = now
-            };
-            _db.Add(workspace);
-            _db.Add(membership);
-            _db.Add(new WorkspaceInstructorProfile
-            {
-                MembershipId = membership.Id,
-                DisplayName = request.DisplayName.Trim(),
-                Title = request.Title?.Trim(),
-                Bio = request.Bio?.Trim(),
-                UpdatedAt = now
-            });
-            _db.Add(application);
-            account.RegistrationIntent = "Educator";
-            account.AuthorizationVersion++;
-            await _db.SaveChangesAsync(cancellationToken);
-            return CreatedAtAction(nameof(GetApplication), new { id = application.Id }, new
-            {
-                application.Id,
-                application.Status,
-                workspaceId = workspace.Id,
-                workspace.Slug
-            });
+        public sealed class SubmitEvidenceRequest
+        {
+            [StringLength(20_000)] public string EvidenceJson { get; set; } = "[]";
         }
 
         [HttpPost("applications/{id:guid}/submit")]
-        public async Task<IActionResult> SubmitApplication(Guid id, CancellationToken cancellationToken)
+        public async Task<IActionResult> SubmitApplication(Guid id, CancellationToken cancellationToken,
+            [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] SubmitEvidenceRequest? evidence = null)
         {
             var accountId = await GetCurrentLearnerIdAsync(_db);
+            await using var transaction = await CourseAccess.BeginMutationAsync(_db, cancellationToken);
             var application = await _db.EducatorApplications.SingleOrDefaultAsync(candidate =>
                 candidate.Id == id && candidate.ApplicantAccountId == accountId,
                 cancellationToken);
@@ -313,12 +340,19 @@ namespace IFA.API.Controllers
             }
 
             var now = UtcNow();
+            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == application.WorkspaceId, cancellationToken);
+            if (workspace.Status != EducatorWorkspaceStatus.Draft || workspace.SuspendedAt.HasValue) return Forbid();
+            if (evidence != null)
+            {
+                if (!ValidJsonArray(evidence.EvidenceJson)) return BadRequest(new { message = "Evidence must be a JSON array." });
+                application.EvidenceJson = evidence.EvidenceJson;
+            }
             application.Status = "PendingReview";
             application.SubmittedAt = now;
-            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == application.WorkspaceId, cancellationToken);
             workspace.Status = EducatorWorkspaceStatus.PendingReview;
             workspace.UpdatedAt = now;
             await _db.SaveChangesAsync(cancellationToken);
+            if (transaction != null) await transaction.CommitAsync(cancellationToken);
             return Ok(new { application.Id, application.Status, application.SubmittedAt });
         }
 
@@ -362,11 +396,12 @@ namespace IFA.API.Controllers
 
             var now = UtcNow();
             var approved = request.Decision == "Approved";
+            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == application.WorkspaceId, cancellationToken);
+            if (workspace.Status != EducatorWorkspaceStatus.PendingReview || workspace.SuspendedAt.HasValue) return Forbid();
             application.Status = request.Decision;
             application.ReviewerAccountId = reviewerId;
             application.DecidedAt = now;
             application.DecisionReason = request.Reason.Trim();
-            var workspace = await _db.EducatorWorkspaces.SingleAsync(candidate => candidate.Id == application.WorkspaceId, cancellationToken);
             workspace.Status = approved ? EducatorWorkspaceStatus.Verified : EducatorWorkspaceStatus.Draft;
             workspace.UpdatedAt = now;
             workspace.AuthorizationVersion++;
@@ -611,17 +646,25 @@ namespace IFA.API.Controllers
                 && candidate.ExpiresAt > now,
                 cancellationToken);
             var account = await _db.Learners.SingleAsync(candidate => candidate.Id == accountId, cancellationToken);
-            if (invitation == null || !account.Email.Equals(invitation.Email, StringComparison.OrdinalIgnoreCase))
+            if (invitation == null || account.DisabledAt.HasValue || !account.EmailVerifiedAt.HasValue
+                || !account.Email.Equals(invitation.Email, StringComparison.OrdinalIgnoreCase))
             {
                 return BadRequest(new { message = "The invitation is invalid, expired, or addressed to another account." });
             }
             var workspace = await _db.EducatorWorkspaces.SingleOrDefaultAsync(candidate => candidate.Id == invitation.WorkspaceId
-                && candidate.Type == EducatorWorkspaceType.Organization && candidate.Status == EducatorWorkspaceStatus.Verified, cancellationToken);
+                && candidate.Type == EducatorWorkspaceType.Organization && candidate.Status == EducatorWorkspaceStatus.Verified && candidate.SuspendedAt == null, cancellationToken);
             if (workspace == null) return Conflict(new { message = "This organization is no longer available for invitations." });
+            if (!await _authorization.CanManageWorkspaceAsync(invitation.InvitedByAccountId, workspace.Id, cancellationToken)) return Forbid();
 
             var membership = await _db.WorkspaceMemberships.SingleOrDefaultAsync(candidate =>
                 candidate.WorkspaceId == invitation.WorkspaceId && candidate.AccountId == accountId,
                 cancellationToken);
+            var educatorGrant = await _db.AccountRoleGrants.SingleOrDefaultAsync(candidate =>
+                candidate.AccountId == accountId && candidate.Role == AccountRoleKind.Educator, cancellationToken);
+            // A stale invitation is not a platform reinstatement or a way to replace a current role.
+            if (membership?.State is WorkspaceMembershipState.Active or WorkspaceMembershipState.Suspended || membership?.SuspendedAt != null
+                || (membership?.State == WorkspaceMembershipState.Revoked && (membership.RevokedAt == null || membership.RevokedAt >= invitation.CreatedAt))
+                || (educatorGrant != null && (!educatorGrant.IsActive || educatorGrant.RevokedAt != null))) return Forbid();
             if (membership == null)
             {
                 membership = new WorkspaceMembership
@@ -672,9 +715,6 @@ namespace IFA.API.Controllers
                     }
                 }
             }
-            var educatorGrant = await _db.AccountRoleGrants.SingleOrDefaultAsync(candidate =>
-                candidate.AccountId == accountId && candidate.Role == AccountRoleKind.Educator,
-                cancellationToken);
             if (educatorGrant == null)
             {
                 _db.Add(new AccountRoleGrant
@@ -686,17 +726,9 @@ namespace IFA.API.Controllers
                     Reason = "Accepted an educator workspace invitation"
                 });
             }
-            else
-            {
-                educatorGrant.IsActive = true;
-                educatorGrant.RevokedAt = null;
-                educatorGrant.RevokedByAccountId = null;
-                educatorGrant.GrantedAt = now;
-                educatorGrant.GrantedByAccountId = invitation.InvitedByAccountId;
-                educatorGrant.Reason = "Accepted an educator workspace invitation";
-            }
             account.Role = "Educator";
             account.RegistrationIntent = "Educator";
+            account.EducatorOnboardingPending = false;
             account.AuthorizationVersion++;
             workspace.AuthorizationVersion++;
             await _db.SaveChangesAsync(cancellationToken);

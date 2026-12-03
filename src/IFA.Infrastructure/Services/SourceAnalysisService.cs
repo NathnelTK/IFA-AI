@@ -37,6 +37,20 @@ namespace IFA.Infrastructure.Services
 
         public async Task<SourceAnalysisResult> AnalyzeAsync(EducatorProject project, CancellationToken ct = default)
         {
+            var conflicts = await InspectAsync(project, ct);
+            await ClearUnresolvedConflictsAsync(project.Id, ct);
+            foreach (var conflict in conflicts) _context.Add(conflict);
+            await _context.SaveChangesAsync(ct);
+            return new SourceAnalysisResult { Conflicts = conflicts.Select(conflict => new SourceConflictFinding
+            {
+                Kind = conflict.Kind, SourceIds = conflict.ParticipatingSources().ToList(), Explanation = conflict.Explanation,
+                SuggestedResolutions = conflict.Suggestions()
+            }).ToList() };
+        }
+
+        // Studio persists these findings together with its leased job's review checkpoint.
+        public async Task<List<SourceConflict>> InspectAsync(EducatorProject project, CancellationToken ct = default)
+        {
             ct.ThrowIfCancellationRequested();
             var sources = GetAcceptedSources(project.Sources);
             var digest = BuildDigest(sources);
@@ -61,39 +75,15 @@ namespace IFA.Infrastructure.Services
             if (findings == null)
                 throw new AiUnavailableException("AI source analysis did not return valid findings. No conflicts were cleared; analysis must be retried.");
 
-            await ClearUnresolvedConflictsAsync(project.Id, ct);
-            var result = new SourceAnalysisResult();
-            foreach (var finding in findings)
+            return findings.Select(finding => new SourceConflict
             {
-                var sourceIds = finding.SourceIndexes!
-                    .Select(i => sources[i].Id)
-                    .Distinct()
-                    .ToList();
-
-                var kind = NormalizeKind(finding.Kind);
-                var conflict = new SourceConflict
-                {
-                    Id = Guid.NewGuid(),
-                    ProjectId = project.Id,
-                    Kind = kind,
-                    SourceIds = string.Join(";", sourceIds),
-                    Explanation = finding.Explanation!.Trim(),
-                    SuggestedResolutions = JsonSerializer.Serialize(
-                        (finding.SuggestedResolutions ?? new List<string>()).Take(5).ToList()),
-                    CreatedAt = DateTime.UtcNow
-                };
-                _context.Add(conflict);
-                result.Conflicts.Add(new SourceConflictFinding
-                {
-                    Kind = kind,
-                    SourceIds = sourceIds,
-                    Explanation = conflict.Explanation,
-                    SuggestedResolutions = (finding.SuggestedResolutions ?? new List<string>()).Take(5).ToList()
-                });
-            }
-
-            await _context.SaveChangesAsync(ct);
-            return result;
+                ProjectId = project.Id,
+                Kind = NormalizeKind(finding.Kind),
+                SourceIds = string.Join(";", finding.SourceIndexes!.Select(index => sources[index].Id).Distinct()),
+                Explanation = finding.Explanation!.Trim(),
+                SuggestedResolutions = JsonSerializer.Serialize(finding.SuggestedResolutions),
+                CreatedAt = DateTime.UtcNow
+            }).ToList();
         }
 
         private async Task ClearUnresolvedConflictsAsync(Guid projectId, CancellationToken ct)

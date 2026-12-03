@@ -63,6 +63,17 @@ services:
       BFF_INTERNAL_SECRET: ${BFF_INTERNAL_SECRET:-}
       AUTH_CONTEXT_PEPPER: ${AUTH_CONTEXT_PEPPER:-}
       AUTH_DATA_PROTECTION_KEY: ${AUTH_DATA_PROTECTION_KEY:-}
+      Email__DeliveryMode: ${EMAIL_DELIVERY_MODE:-Development}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      AUTH_PUBLIC_URL: ${AUTH_PUBLIC_URL:-http://localhost:5173}
+      Auth__Google__ClientId: ${Auth__Google__ClientId:-}
+      Auth__Google__ClientSecret: ${Auth__Google__ClientSecret:-}
+      Auth__Google__RedirectUri: ${Auth__Google__RedirectUri:-}
+      Auth__PreapprovedEducators__0__Email: ${Auth__PreapprovedEducators__0__Email:-}
+      Auth__PreapprovedEducators__0__WorkspaceType: ${Auth__PreapprovedEducators__0__WorkspaceType:-Individual}
+      Auth__PreapprovedEducators__0__OrganizationName: ${Auth__PreapprovedEducators__0__OrganizationName:-}
+      LocalWhisper__Enabled: ${LocalWhisper__Enabled:-false}
       Features__OpaqueSessions: ${Features__OpaqueSessions:-false}
       Features__Workspaces: ${Features__Workspaces:-false}
       Features__UnifiedAuthoring: ${Features__UnifiedAuthoring:-false}
@@ -138,6 +149,11 @@ services:
       PAYMENT_RETURN_ORIGINS: ${PAYMENT_RETURN_ORIGINS:-http://localhost:5173}
       Workers__Generation__Enabled: "true"
       Workers__Outbox__Enabled: "true"
+      LocalWhisper__Enabled: ${LocalWhisper__Enabled:-false}
+      LocalWhisper__FfmpegPath: ${LocalWhisper__FfmpegPath:-}
+      LocalWhisper__WhisperPath: ${LocalWhisper__WhisperPath:-}
+      LocalWhisper__ModelPath: ${LocalWhisper__ModelPath:-}
+      LocalWhisper__TimeoutSeconds: ${LocalWhisper__TimeoutSeconds:-600}
       BFF_INTERNAL_SECRET: ${BFF_INTERNAL_SECRET:-}
       AUTH_CONTEXT_PEPPER: ${AUTH_CONTEXT_PEPPER:-}
       AUTH_DATA_PROTECTION_KEY: ${AUTH_DATA_PROTECTION_KEY:-}

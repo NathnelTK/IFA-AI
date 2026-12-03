@@ -1,8 +1,5 @@
-using System.Data;
 using System.Text.Json;
 using IFA.Domain.Entities;
-using IFA.Infrastructure.Services;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace IFA.Infrastructure.Data;
@@ -15,63 +12,8 @@ internal static class WetforgeDemoSeeder
     private const string Name = "Wetforge";
     private const string CourseTitle = "Getting Started with Wetforge";
 
-    public static async Task SeedAsync(ApplicationDbContext db, ILogger logger)
-    {
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        // The workspace is the installation marker. Never repair an owner's edits, deletions or unpublish action.
-        if (await db.EducatorWorkspaces.AnyAsync(workspace => workspace.Id == WorkspaceId)) return;
-        if (await db.EducatorWorkspaces.AnyAsync(workspace => workspace.Slug == Slug)
-            || await db.OrganizationSites.AnyAsync(site => site.Slug == Slug)
-            || await db.PublicSlugAliases.AnyAsync(alias => alias.TargetType == "Organization" && alias.Slug == Slug)
-            || await db.Courses.AnyAsync(course => course.Id == CourseId))
-        {
-            logger.LogWarning("Skipping the Wetforge demo: its slug or course identity is already in use. Existing data was not changed.");
-            return;
-        }
-
-        var educator = await db.Learners.SingleAsync(account => account.Email == DemoAccounts.EducatorEmail);
-        var now = DateTime.UtcNow;
-        db.EducatorWorkspaces.Add(new EducatorWorkspace
-        {
-            Id = WorkspaceId, Name = Name, Slug = Slug, Type = EducatorWorkspaceType.Organization,
-            Status = EducatorWorkspaceStatus.Verified, CreatedByAccountId = educator.Id, CreatedAt = now, UpdatedAt = now
-        });
-        var membership = new WorkspaceMembership
-        {
-            WorkspaceId = WorkspaceId, AccountId = educator.Id, Role = WorkspaceMembershipRole.Owner,
-            State = WorkspaceMembershipState.Active, AcceptedAt = now
-        };
-        db.WorkspaceMemberships.Add(membership);
-        educator.AuthorizationVersion++;
-        db.WorkspaceInstructorProfiles.Add(new WorkspaceInstructorProfile
-        {
-            MembershipId = membership.Id, DisplayName = educator.Name, Title = "Workshop instructor",
-            Bio = "Teaches course design by pairing each short demonstration with a task learners can check for themselves."
-        });
-
-        AddSite(db, educator.Name, now);
-        var course = BuildCourse(educator.Id, now);
-        db.Courses.Add(course);
-        var project = new EducatorProject
-        {
-            WorkspaceId = WorkspaceId, EducatorLearnerId = educator.Id, CourseId = course.Id,
-            Title = course.Title, Description = course.Description, Status = "Published"
-        };
-        db.EducatorProjects.Add(project);
-        db.AuthoringProjects.Add(new AuthoringProject
-        {
-            Id = project.Id, LegacyEducatorProjectId = project.Id, WorkspaceId = WorkspaceId, CourseId = course.Id,
-            CreatedByAccountId = educator.Id, Mode = AuthoringMode.Manual, State = AuthoringProjectState.PublishReady,
-            Title = course.Title
-        });
-        db.LegacyProjectAliases.Add(new LegacyProjectAlias { LegacyProjectId = project.Id, AuthoringProjectId = project.Id });
-        await db.SaveChangesAsync();
-
-        // Site, drafts, immutable release, open cohort and publication event must either all exist or none exist.
-        await new CourseReleaseService(db, TimeProvider.System).PublishInTransactionAsync(course.Id, educator.Id);
-        await transaction.CommitAsync();
-        logger.LogInformation("Seeded Wetforge at /org/wetforge and its beginner course at /courses/{CourseId}.", course.Id);
-    }
+    public static Task SeedAsync(ApplicationDbContext db, ILogger logger) => OrganizationDemoSeeder.SeedAsync(db, logger,
+        WorkspaceId, Name, Slug, CourseId, (context, educator, _, now) => AddSite(context, educator.Name, now), BuildCourse);
 
     private static void AddSite(ApplicationDbContext db, string instructor, DateTime now)
     {

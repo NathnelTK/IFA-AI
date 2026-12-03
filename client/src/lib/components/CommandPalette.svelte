@@ -7,6 +7,7 @@
   import { get } from 'svelte/store';
 
   export let isOpen = false;
+  export let studio = false;
   export let query = '';
 
   const dispatch = createEventDispatcher();
@@ -29,6 +30,11 @@
     { type: 'page', title: 'Research', subtitle: 'Sources & summaries', href: '/research' },
     { type: 'page', title: 'Settings', subtitle: 'Preferences', href: '/settings' }
   ];
+  const studioPages: Result[] = [
+    { type: 'page', title: 'Courses', subtitle: 'Your Studio library', href: '/studio/courses' },
+    { type: 'page', title: 'Create course', subtitle: 'Manual, materials or AI', href: '/studio/create' },
+    { type: 'page', title: 'Studio settings', subtitle: 'Educator preferences', href: '/studio/settings' }
+  ];
 
   // Results are only shown once the learner actually types something.
   let results: Result[] = [];
@@ -42,7 +48,7 @@
 
   function localPageResults(q: string): Result[] {
     const needle = q.toLowerCase();
-    return pages.filter(
+    return (studio ? studioPages : pages).filter(
       (p) => p.title.toLowerCase().includes(needle) || p.subtitle.toLowerCase().includes(needle)
     );
   }
@@ -54,6 +60,7 @@
     searchError = false;
 
     try {
+      if (studio) { results = localPageResults(q); selectedIndex = 0; return; }
       const remote = await searchApi.query(q);
       if (seq !== requestSeq) return; // a newer query superseded this one
 
@@ -217,7 +224,7 @@
           type="text"
           bind:value={query}
           use:focusOnMount
-          placeholder="Search courses, lessons, pages..."
+          placeholder={studio ? 'Find a Studio page...' : 'Search courses, lessons, pages...'}
           class="flex-1 bg-transparent text-sm text-ifa-text-primary placeholder-ifa-text-muted focus:outline-none"
         />
         {#if loading}
@@ -241,7 +248,7 @@
             <Search class="w-6 h-6 text-ifa-text-muted mx-auto mb-3" />
             <p class="text-sm font-medium text-ifa-text-primary">Search Witforge</p>
             <p class="text-xs text-ifa-text-secondary mt-1">
-              Type to search your courses, lessons and pages.
+              {studio ? 'Type to find a page in Educator Studio.' : 'Type to search your courses, lessons and pages.'}
             </p>
           </div>
         {:else if loading && results.length === 0}

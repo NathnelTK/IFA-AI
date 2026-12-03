@@ -365,9 +365,7 @@
       </h1>
     </div>
 
-    <div class="text-xs text-ifa-text-muted hidden sm:block">
-      Select your preferred creation method below
-    </div>
+    <a href="/studio/create" class="text-xs font-semibold text-ifa-pine underline">Change creation method</a>
   </header>
 
   {#if !sessionReady}
@@ -399,54 +397,6 @@
   {:else}
     <!-- Main Studio Creation Hub -->
     <main class="flex-1 max-w-6xl w-full mx-auto p-6 md:p-8 space-y-6">
-
-      <!-- Creation Mode Switcher (The 4 Entry Points + Templates) -->
-      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 bg-ifa-card p-1.5 rounded-2xl border border-ifa-border shadow-sm">
-        <button
-          type="button"
-          on:click={() => (currentMode = 'manual')}
-          class="flex flex-col sm:flex-row items-center justify-center gap-2 py-3 px-2 rounded-xl text-xs font-bold transition {currentMode === 'manual' ? 'bg-ifa-pine text-white shadow-sm' : 'text-ifa-text-secondary hover:text-ifa-text-primary hover:bg-ifa-card-muted'}"
-        >
-          <BookOpen class="w-4 h-4" />
-          <span>Manual Setup</span>
-        </button>
-
-        <button
-          type="button"
-          on:click={() => (currentMode = 'templates')}
-          class="flex flex-col sm:flex-row items-center justify-center gap-2 py-3 px-2 rounded-xl text-xs font-bold transition {currentMode === 'templates' ? 'bg-ifa-pine text-white shadow-sm' : 'text-ifa-text-secondary hover:text-ifa-text-primary hover:bg-ifa-card-muted'}"
-        >
-          <Layers class="w-4 h-4" />
-          <span>Template Library</span>
-        </button>
-
-        <button
-          type="button"
-          on:click={() => (currentMode = 'ai_prompt')}
-          class="flex flex-col sm:flex-row items-center justify-center gap-2 py-3 px-2 rounded-xl text-xs font-bold transition {currentMode === 'ai_prompt' ? 'bg-ifa-pine text-white shadow-sm' : 'text-ifa-text-secondary hover:text-ifa-text-primary hover:bg-ifa-card-muted'}"
-        >
-          <Sparkles class="w-4 h-4" />
-          <span>Generate with AI</span>
-        </button>
-
-        <button
-          type="button"
-          on:click={() => (currentMode = 'materials')}
-          class="flex flex-col sm:flex-row items-center justify-center gap-2 py-3 px-2 rounded-xl text-xs font-bold transition {currentMode === 'materials' ? 'bg-ifa-pine text-white shadow-sm' : 'text-ifa-text-secondary hover:text-ifa-text-primary hover:bg-ifa-card-muted'}"
-        >
-          <Link2 class="w-4 h-4" />
-          <span>From Materials</span>
-        </button>
-
-        <button
-          type="button"
-          on:click={() => { currentMode = 'conversation'; startConversation(); }}
-          class="flex flex-col sm:flex-row items-center justify-center gap-2 py-3 px-2 rounded-xl text-xs font-bold transition {currentMode === 'conversation' ? 'bg-ifa-pine text-white shadow-sm' : 'text-ifa-text-secondary hover:text-ifa-text-primary hover:bg-ifa-card-muted'}"
-        >
-          <Send class="w-4 h-4" />
-          <span>AI Conversation</span>
-        </button>
-      </div>
 
       <!-- Feedback / Alerts -->
       {#if error}

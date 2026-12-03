@@ -3,10 +3,12 @@
   import { ArrowLeft, CheckCircle2, XCircle, RotateCcw, Award, Loader2 } from 'lucide-svelte';
   import type { Quiz } from '$lib/types';
   import { apiErrorMessage, quizzesApi, type QuizSubmissionResultDto } from '$lib/api';
+  import ProtectedCourseContent from '$lib/components/course/ProtectedCourseContent.svelte';
 
   export let quiz: Quiz;
   export let moduleTitle: string;
   export let readOnly = false;
+  export let contentProtectionEnabled = false;
 
   const dispatch = createEventDispatcher<{
     back: void;
@@ -121,6 +123,7 @@
     {/if}
 
     <!-- Questions -->
+    <ProtectedCourseContent enabled={contentProtectionEnabled}>
     <div class="space-y-5">
       {#each quiz.questions as q, qi}
         {@const feedback = result?.questionFeedbacks.find((item) => item.questionId === q.id)}
@@ -164,6 +167,7 @@
       {/each}
       {#if quiz.questions.length === 0}<p class="text-sm text-ifa-text-secondary">No saved questions are available for this assessment.</p>{/if}
     </div>
+    </ProtectedCourseContent>
 
     <!-- Actions -->
     <div class="flex items-center gap-3 pt-2">

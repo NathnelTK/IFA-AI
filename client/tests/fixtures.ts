@@ -103,6 +103,7 @@ function responsesFor(role: Role): Map<string, MockResponse> {
 	if (role === 'anonymous') {
 		return new Map([
 			['GET /api/auth/me', { status: 401, body: { message: 'Unauthorized' } }],
+			['GET /api/auth/providers', { body: { googleOrigin: null } }],
 			[
 				'POST /api/auth/login',
 				{
@@ -140,6 +141,7 @@ function responsesFor(role: Role): Map<string, MockResponse> {
 	const identity = identities[role];
 	const common: Array<[string, MockResponse]> = [
 		['GET /api/auth/me', { body: learnerMe(identity) }],
+		['GET /api/auth/providers', { body: { googleOrigin: null } }],
 		['GET /api/settings', { body: settings(identity) }],
 		['GET /api/notifications?unreadOnly=true', { body: [] }],
 		['GET /api/courses', { body: [] }],

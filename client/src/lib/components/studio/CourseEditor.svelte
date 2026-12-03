@@ -24,8 +24,10 @@
   } from 'lucide-svelte';
   import { apiErrorMessage, assetsApi, coursesApi, educatorApi, type CourseDetailDto, type LiveSessionDto, type AssignmentDto, type QuizAuthoringDto, type CourseVisibility } from '$lib/api';
   import QuizEditor from './QuizEditor.svelte';
+  import CourseShareDialog from '$lib/components/CourseShareDialog.svelte';
   import LessonBlockEditor from './LessonBlockEditor.svelte';
   import AssetUploader from '$lib/components/assets/AssetUploader.svelte';
+  import LessonVideoEditor from './LessonVideoEditor.svelte';
 
   export let courseId: string;
   export let refreshKey = '';
@@ -34,6 +36,7 @@
   const dispatch = createEventDispatcher<{ saved: CourseDetailDto }>();
 
   let course: CourseDetailDto | null = null;
+  let inviteOpen = false;
   let loading = true;
   let error = '';
   let notice = '';
@@ -42,7 +45,6 @@
   let loadedKey = '';
   let loadSequence = 0;
   let mutating = false;
-  let publishPrice: number | undefined;
 
   // Curriculum state
   let savingModuleId: string | null = null;
@@ -54,6 +56,7 @@
     lessons: Array<{ id: string; title: string; content: string; order: number; readingTimeMinutes: number; youTubeVideoId: string; videoUrl: string; captionUrl: string; transcriptText: string; transcriptLanguage: string }>;
   };
   let moduleDrafts: Record<string, ModuleDraft> = {};
+  let lessonUploads: Record<string, boolean> = {};
   let quizDrafts: Record<string, QuizAuthoringDto[]> = {};
   let savedModules: Record<string, string> = {};
   let savedQuizzes: Record<string, string> = {};
@@ -96,6 +99,7 @@
   let instructorTitle = '';
   let courseAssistantEnabled = true;
   let awardsCertificate = true;
+  let contentProtectionEnabled = false;
 
   // Live Sessions state
   let liveSessions: LiveSessionDto[] = [];
@@ -122,14 +126,15 @@
   let assignmentMaxScore = 100;
   let addingAssignment = false;
 
-  $: settingsDraft = { title, description, overview, category, targetAudience, estimatedDuration, level, language, objectivesText, requirePassingQuizzes, maxQuizAttempts, visibility, enrollmentLimit, enrollmentOpensAt, enrollmentClosesAt, instructorTitle, accentColor, themeMode, enrollmentMode, passingScorePercentage, prerequisites, instructorBio, courseAssistantEnabled, awardsCertificate };
+  $: settingsDraft = { title, description, overview, category, targetAudience, estimatedDuration, level, language, objectivesText, requirePassingQuizzes, maxQuizAttempts, visibility, enrollmentLimit, enrollmentOpensAt, enrollmentClosesAt, instructorTitle, accentColor, themeMode, enrollmentMode, passingScorePercentage, prerequisites, instructorBio, courseAssistantEnabled, awardsCertificate, contentProtectionEnabled };
   $: dirtyModules = Object.keys(moduleDrafts).filter((id) => JSON.stringify(moduleDrafts[id]) !== savedModules[id]);
   $: dirtyQuizzes = Object.keys(quizDrafts).filter((id) => JSON.stringify(quizDrafts[id]) !== savedQuizzes[id]);
   $: settingsDirty = !!course && JSON.stringify(settingsDraft) !== savedSettings;
   $: contentDirty = dirtyModules.length > 0 || dirtyQuizzes.length > 0 || settingsDirty;
-  $: dirty = contentDirty || !!newModuleTitle || !!newLessonTitle || !!sessionTitle || !!sessionMeetingUrl || !!assignmentTitle || !!assignmentInstructions || (showAddSession && !!sessionTime);
+  $: uploadingLesson = Object.values(lessonUploads).some(Boolean);
+  $: dirty = contentDirty || uploadingLesson || !!newModuleTitle || !!newLessonTitle || !!sessionTitle || !!sessionMeetingUrl || !!assignmentTitle || !!assignmentInstructions || (showAddSession && !!sessionTime);
   $: readOnly = generationActive || course?.isPublished === true;
-  $: writing = mutating || addingModule || addingLesson || savingModuleId !== null || aiBusyModuleId !== null || savingBranding || addingSession || addingAssignment;
+  $: writing = uploadingLesson || mutating || addingModule || addingLesson || savingModuleId !== null || aiBusyModuleId !== null || savingBranding || addingSession || addingAssignment;
 
   onMount(() => { mounted = true; });
   $: if (mounted && courseId && loadedKey !== `${courseId}:${refreshKey}`) {
@@ -205,7 +210,8 @@
         enrollmentMode = detail.enrollmentMode || 'Open'; passingScorePercentage = detail.passingScorePercentage ?? 70;
         prerequisites = detail.prerequisites || ''; instructorBio = detail.instructorBio || '';
         courseAssistantEnabled = detail.courseAssistantEnabled !== false; awardsCertificate = detail.awardsCertificate !== false;
-        savedSettings = JSON.stringify({ title, description, overview, category, targetAudience, estimatedDuration, level, language, objectivesText, requirePassingQuizzes, maxQuizAttempts, visibility, enrollmentLimit, enrollmentOpensAt, enrollmentClosesAt, instructorTitle, accentColor, themeMode, enrollmentMode, passingScorePercentage, prerequisites, instructorBio, courseAssistantEnabled, awardsCertificate });
+        contentProtectionEnabled = detail.contentProtectionEnabled === true;
+        savedSettings = JSON.stringify({ title, description, overview, category, targetAudience, estimatedDuration, level, language, objectivesText, requirePassingQuizzes, maxQuizAttempts, visibility, enrollmentLimit, enrollmentOpensAt, enrollmentClosesAt, instructorTitle, accentColor, themeMode, enrollmentMode, passingScorePercentage, prerequisites, instructorBio, courseAssistantEnabled, awardsCertificate, contentProtectionEnabled });
       }
       course = detail;
       dispatch('saved', detail);
@@ -249,22 +255,29 @@
     expandedModules = { ...expandedModules, [moduleId]: !expandedModules[moduleId] };
   }
 
-  async function addLessonAsset(moduleId: string, lessonIndex: number, asset: { assetId: string; fileName: string }) {
+  async function addLessonAsset(moduleId: string, lessonId: string, asset: { assetId: string; fileName: string; contentType: string }) {
     try {
-      await assetsApi.attachToCourse(asset.assetId, courseId);
-      const lesson = moduleDrafts[moduleId].lessons[lessonIndex];
+      const lesson = moduleDrafts[moduleId]?.lessons.find((item) => item.id === lessonId);
+      if (!lesson || readOnly) return;
       const url = `/api/assets/${asset.assetId}/download`;
       const isImage = /\.(png|jpe?g|webp|gif)$/i.test(asset.fileName);
-      const isVideo = /\.(mp4|webm)$/i.test(asset.fileName);
-      const isCaption = /\.vtt$/i.test(asset.fileName);
-      if (isVideo) lesson.videoUrl = url;
-      else if (isCaption) lesson.captionUrl = url;
-      else {
+      const isVideo = ['video/mp4', 'video/webm'].includes(asset.contentType);
+      const isCaption = asset.contentType === 'text/vtt';
+      if (isVideo) {
+        if ((lesson.videoUrl || lesson.youTubeVideoId) && !confirm('Replace the current lesson video? Your transcript and captions will be kept.')) return;
+        lesson.videoUrl = url;
+        lesson.youTubeVideoId = '';
+      } else if (isCaption) {
+        if (!lesson.videoUrl) { error = 'Select a lesson video before attaching a WebVTT track.'; return; }
+        if (lesson.captionUrl && !confirm('Replace the current caption track with this WebVTT?')) return;
+        lesson.captionUrl = url;
+      } else {
+        await assetsApi.attachToCourse(asset.assetId, courseId);
         const block = isImage ? `![${asset.fileName}](${url})` : `[Download: ${asset.fileName}](${url})`;
         lesson.content = `${lesson.content.trim()}\n\n${block}`.trim();
       }
       moduleDrafts = { ...moduleDrafts };
-      notice = `${asset.fileName} attached to ${lesson.title}.`;
+      notice = `${asset.fileName} selected for ${lesson.title}. Save Module Changes to keep it.`;
     } catch (cause) { error = apiErrorMessage(cause, 'The lesson asset could not be attached.'); }
   }
 
@@ -324,7 +337,17 @@
   async function saveModule(moduleId: string) {
     if (!course || savingModuleId || readOnly || mutating) return;
     savingModuleId = moduleId;
-    await mutate(() => educatorApi.updateModule(courseId, moduleId, moduleDrafts[moduleId]), 'Module changes saved.', `module:${moduleId}`);
+    const draft = moduleDrafts[moduleId];
+    const baseline: ModuleDraft = JSON.parse(savedModules[moduleId]);
+    const lessons = draft.lessons.map(({ videoUrl, captionUrl, transcriptText, transcriptLanguage, youTubeVideoId, ...lesson }) => {
+      const media = { videoUrl, captionUrl, transcriptText, transcriptLanguage, youTubeVideoId };
+      const previous = baseline.lessons.find((l) => l.id === lesson.id);
+      const changed = (Object.keys(media) as Array<keyof typeof media>).filter((key) => media[key] !== previous?.[key]);
+      return { ...lesson, ...Object.fromEntries(changed.map((key) => [key, media[key]])),
+        expectedMedia: changed.length && previous ? { videoUrl: previous.videoUrl, youTubeVideoId: previous.youTubeVideoId,
+          ...Object.fromEntries(changed.map((key) => [key, previous[key]])) } : undefined };
+    });
+    await mutate(() => educatorApi.updateModule(courseId, moduleId, { ...draft, lessons }), 'Module changes saved.', `module:${moduleId}`);
     savingModuleId = null;
   }
 
@@ -384,16 +407,16 @@
       enrollmentOpensAt: enrollmentOpensAt ? new Date(enrollmentOpensAt).toISOString() : null,
       enrollmentClosesAt: enrollmentClosesAt ? new Date(enrollmentClosesAt).toISOString() : null,
       instructorTitle, accentColor, themeMode, enrollmentMode, passingScorePercentage, prerequisites, instructorBio,
-      courseAssistantEnabled, awardsCertificate
+      courseAssistantEnabled, awardsCertificate, contentProtectionEnabled
     }), 'Course details and settings saved.', 'settings');
     savingBranding = false;
   }
 
-  async function publish(isPaid = false) {
+  async function publish() {
     if (!course || readOnly || writing) return;
     if (dirty) { error = 'Save all changes before publishing. Only saved content can be published.'; return; }
-    if (isPaid && (!publishPrice || publishPrice <= 0)) { error = 'Enter a valid price for paid checkout.'; return; }
-    await mutate(() => educatorApi.publishCourse(courseId, isPaid ? { isPaid: true, price: publishPrice, currency: 'ETB' } : { isPaid: false }), 'Course published with the saved visibility and enrollment settings.');
+    if (course.isPaid && !confirm('This was a paid course. Publish it for free with the saved access settings?')) return;
+    await mutate(() => educatorApi.publishCourse(courseId, { isPaid: false }), 'Course published with the saved visibility and enrollment settings.');
   }
 
   async function unpublish() {
@@ -549,9 +572,13 @@
         Reload
       </button>
       {#if course?.isPublished}
+        {#if course.id === courseId && course.isOwner && (course.visibility === 'Private' || course.enrollmentMode === 'InviteOnly')}
+          <button type="button" on:click={() => (inviteOpen = true)} disabled={loading || writing} class="px-3.5 py-2 rounded-xl bg-ifa-pine text-white text-xs font-bold disabled:opacity-50">Invite a learner</button>
+          {#if inviteOpen}<CourseShareDialog isOpen privateInvite {courseId} courseTitle={course.title} on:close={() => (inviteOpen = false)} />{/if}
+        {/if}
         <button type="button" on:click={unpublish} disabled={writing} class="px-3.5 py-2 rounded-xl border border-ifa-border text-xs font-bold text-ifa-text-primary disabled:opacity-50">Unpublish to Edit</button>
       {:else if course}
-        <button type="button" on:click={() => publish(false)} disabled={loading || writing || generationActive || dirty} class="px-3.5 py-2 rounded-xl bg-ifa-pine text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"><Globe class="w-3.5 h-3.5" />Publish Free</button>
+        <button type="button" on:click={publish} disabled={loading || writing || generationActive || dirty} class="px-3.5 py-2 rounded-xl bg-ifa-pine text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"><Globe class="w-3.5 h-3.5" />Publish course</button>
       {/if}
     </div>
     {/if}
@@ -564,7 +591,7 @@
   <div class="flex overflow-x-auto whitespace-nowrap border-b border-ifa-border px-5 bg-ifa-bg/50">
     <button
       type="button"
-      on:click={() => (activeTab = 'curriculum')}
+       disabled={uploadingLesson} on:click={() => (activeTab = 'curriculum')}
       class="py-3 px-4 text-xs font-bold border-b-2 transition flex items-center gap-1.5 {activeTab === 'curriculum' ? 'border-ifa-pine text-ifa-pine' : 'border-transparent text-ifa-text-secondary hover:text-ifa-text-primary'}"
     >
       <BookOpen class="w-3.5 h-3.5" />
@@ -572,7 +599,7 @@
     </button>
     <button
       type="button"
-      on:click={() => (activeTab = 'branding')}
+       disabled={uploadingLesson} on:click={() => (activeTab = 'branding')}
       class="py-3 px-4 text-xs font-bold border-b-2 transition flex items-center gap-1.5 {activeTab === 'branding' ? 'border-ifa-pine text-ifa-pine' : 'border-transparent text-ifa-text-secondary hover:text-ifa-text-primary'}"
     >
       <Palette class="w-3.5 h-3.5" />
@@ -580,7 +607,7 @@
     </button>
     <button
       type="button"
-      on:click={() => (activeTab = 'sessions')}
+       disabled={uploadingLesson} on:click={() => (activeTab = 'sessions')}
       class="py-3 px-4 text-xs font-bold border-b-2 transition flex items-center gap-1.5 {activeTab === 'sessions' ? 'border-ifa-pine text-ifa-pine' : 'border-transparent text-ifa-text-secondary hover:text-ifa-text-primary'}"
     >
       <Video class="w-3.5 h-3.5" />
@@ -588,7 +615,7 @@
     </button>
     <button
       type="button"
-      on:click={() => (activeTab = 'assignments')}
+       disabled={uploadingLesson} on:click={() => (activeTab = 'assignments')}
       class="py-3 px-4 text-xs font-bold border-b-2 transition flex items-center gap-1.5 {activeTab === 'assignments' ? 'border-ifa-pine text-ifa-pine' : 'border-transparent text-ifa-text-secondary hover:text-ifa-text-primary'}"
     >
       <FileCheck class="w-3.5 h-3.5" />
@@ -810,23 +837,18 @@
                           <div>
                             <p class="mb-1 text-[11px] font-semibold text-ifa-text-secondary">Visual lesson blocks</p>
                             <LessonBlockEditor bind:value={lesson.content} disabled={readOnly || mutating} />
-                            {#if course?.workspaceId && $session.studioFeatures.assetUploads}<div class="mt-2"><AssetUploader purpose="CourseMaterial" workspaceId={course.workspaceId} {courseId} label="Upload image, video, document, or downloadable lesson resource" on:complete={(event) => addLessonAsset(mod.id, li, event.detail)} /></div>{/if}
+                            {#if course?.workspaceId && $session.studioFeatures.assetUploads}<div class="mt-2"><AssetUploader purpose="CourseMaterial" workspaceId={course.workspaceId} {courseId} accept=".pdf,.docx,.pptx,.txt,.md,video/mp4,video/webm,.mp4,.webm,.jpg,.jpeg,.png,.webp" label="Upload a lesson resource" on:busy={(e) => lessonUploads[lesson.id] = e.detail} on:complete={(event) => addLessonAsset(mod.id, lesson.id, event.detail)} /><p class="mt-1 text-xs text-ifa-text-muted">MP4, WebM, images or documents. Only upload material you have permission to share.</p></div>{/if}
                           </div>
                           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <label class="text-[11px] text-ifa-text-secondary">Reading Time (Minutes)
                               <input type="number" min="1" max="600" bind:value={lesson.readingTimeMinutes} class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
                             </label>
-                            <label class="text-[11px] text-ifa-text-secondary">YouTube Video ID (Optional)
-                              <input type="text" bind:value={lesson.youTubeVideoId} placeholder="11-character video ID" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
-                            </label>
-                            <label class="text-[11px] text-ifa-text-secondary">Raw video URL (MP4/WebM)
-                              <input type="url" bind:value={lesson.videoUrl} placeholder="Upload above or paste an HTTPS URL" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
-                            </label>
-                            <label class="text-[11px] text-ifa-text-secondary">Caption track URL (WebVTT)
-                              <input type="url" bind:value={lesson.captionUrl} placeholder="Upload a .vtt file above or paste an HTTPS URL" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" />
-                            </label>
                           </div>
-                          <div class="grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]"><label class="text-[11px] text-ifa-text-secondary">Transcript language<input bind:value={lesson.transcriptLanguage} maxlength="16" placeholder="en" class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary" /></label><label class="text-[11px] text-ifa-text-secondary">Searchable transcript<textarea bind:value={lesson.transcriptText} rows="5" maxlength="100000" placeholder="Add an accurate transcript for captions, search, text-to-speech, and screen-reader access." class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs text-ifa-text-primary"></textarea></label></div>
+                          <LessonVideoEditor {courseId} lessonId={lesson.id} workspaceId={$session.studioFeatures.assetUploads ? course.workspaceId ?? undefined : undefined}
+                            savedVideoUrl={mod.lessons.find((item) => item.id === lesson.id)?.videoUrl ?? ''}
+                            on:busy={(e) => lessonUploads[lesson.id] = e.detail}
+                            bind:videoUrl={lesson.videoUrl} bind:youTubeVideoId={lesson.youTubeVideoId} bind:captionUrl={lesson.captionUrl}
+                            bind:transcriptText={lesson.transcriptText} bind:transcriptLanguage={lesson.transcriptLanguage} />
                         </div>
                       {:else}
                         <p class="text-xs text-ifa-text-muted">No lessons yet. Add a lesson, write its content, and save the module.</p>
@@ -971,7 +993,7 @@
               >
                 <option value="Open">Open Enrollment (Instant Access)</option>
                 <option value="ApprovalRequired">Educator Approval Required</option>
-                <option value="InviteOnly">Invite Only (Share Code)</option>
+                <option value="InviteOnly">Invite Only (Verified Recipient Email)</option>
               </select>
             </div>
 
@@ -998,6 +1020,13 @@
             <label class="sm:col-span-2 flex items-center gap-2 text-xs text-ifa-text-primary"><input type="checkbox" bind:checked={requirePassingQuizzes} />Require passing quizzes to complete this course</label>
             <label class="sm:col-span-2 flex items-start gap-2 rounded-xl border border-ifa-border bg-ifa-card-muted p-3 text-xs text-ifa-text-primary"><input class="mt-0.5" type="checkbox" bind:checked={courseAssistantEnabled} /><span><strong class="block">Enable Course Assistant</strong><span class="text-ifa-text-muted">Learners can use the course-aware AI assistant while studying. Disable it to hide and block the assistant for this course.</span></span></label>
             <label class="sm:col-span-2 flex items-start gap-2 rounded-xl border border-ifa-border bg-ifa-card-muted p-3 text-xs text-ifa-text-primary"><input class="mt-0.5" type="checkbox" bind:checked={awardsCertificate} /><span><strong class="block">Offer a completion certificate</strong><span class="text-ifa-text-muted">Show learners that successful completion can earn a certificate.</span></span></label>
+            <div class="sm:col-span-2 flex items-start gap-2 rounded-xl border border-ifa-border bg-ifa-card-muted p-3 text-xs text-ifa-text-primary">
+              <input id="content-protection" class="mt-0.5" type="checkbox" bind:checked={contentProtectionEnabled} aria-describedby="content-protection-help" />
+              <div>
+                <label for="content-protection" class="font-bold">Discourage copying and printing</label>
+                <p id="content-protection-help" class="mt-1 text-ifa-text-secondary">Off by default. Show a course-use notice on lessons, assignment instructions, quizzes and exams that require enrollment. The reader limits ordinary text copying and omits marked material from browser printouts. Public course outlines and learners' own written work are unaffected. This cannot prevent screenshots, photos or other ways of copying. Each published release keeps its own setting.</p>
+              </div>
+            </div>
             <label class="sm:col-span-2 text-xs font-semibold text-ifa-text-primary">Enrollment Limit (Blank for Unlimited)
               <input type="number" min="1" bind:value={enrollmentLimit} class="mt-1 w-full px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border text-xs" />
             </label>
@@ -1046,14 +1075,6 @@
               <span>Save Details & Settings</span>
             </button>
           </div>
-          <details class="border-t border-ifa-border pt-4">
-            <summary class="text-xs font-semibold text-ifa-text-secondary cursor-pointer">Paid Publishing (Existing Chapa Integration)</summary>
-            <p class="text-xs text-ifa-text-muted mt-2">Optional. Free publishing above does not require a payment provider.</p>
-            <div class="flex flex-wrap items-end gap-2 mt-3">
-              <label class="text-xs text-ifa-text-primary">Price (ETB)<input type="number" min="1" bind:value={publishPrice} class="mt-1 block w-36 px-3 py-2 rounded-xl bg-ifa-card border border-ifa-border" /></label>
-              <button type="button" on:click={() => publish(true)} disabled={dirty || !publishPrice || mutating} class="px-3 py-2 rounded-xl border border-ifa-border text-xs font-semibold text-ifa-text-primary disabled:opacity-50">Publish Paid</button>
-            </div>
-          </details>
         </div>
 
       <!-- TAB 3: LIVE SESSIONS -->
@@ -1277,7 +1298,3 @@
   </div>
   {/if}
 </section>
-
-<style>
-  :global(.dark) .course-editor-shell{color:#17221c!important;background:#eee9de!important;border-color:#c9c2b3!important}:global(.dark) .course-editor-shell :global(.bg-ifa-card){background:#fbf8f1!important}:global(.dark) .course-editor-shell :global(.bg-ifa-card-muted),:global(.dark) .course-editor-shell :global(.bg-ifa-bg\/50){background:#e5dfd2!important}:global(.dark) .course-editor-shell :global(.text-ifa-text-primary){color:#17221c!important}:global(.dark) .course-editor-shell :global(.text-ifa-text-secondary){color:#4c574f!important}:global(.dark) .course-editor-shell :global(.text-ifa-text-muted){color:#68736b!important}:global(.dark) .course-editor-shell :global(input),:global(.dark) .course-editor-shell :global(textarea),:global(.dark) .course-editor-shell :global(select){color:#17221c!important;background:#fffdf8!important;border-color:#c9c2b3!important}
-</style>

@@ -25,13 +25,13 @@
   } from 'lucide-svelte';
   import LessonView from '$lib/components/LessonView.svelte';
   import QuizView from '$lib/components/QuizView.svelte';
+  import ProtectedCourseContent from '$lib/components/course/ProtectedCourseContent.svelte';
   import CourseChatbot from '$lib/components/CourseChatbot.svelte';
   import CourseShareDialog from '$lib/components/CourseShareDialog.svelte';
   import AssetUploader from '$lib/components/assets/AssetUploader.svelte';
   import CourseReviews from '$lib/components/CourseReviews.svelte';
   import {
     coursesApi,
-    paymentsApi,
     apiErrorMessage,
     type CourseDiscussionDto,
     type LiveSessionDto,
@@ -71,6 +71,7 @@
   let outlineTab: 'curriculum' | 'discussions' | 'sessions' | 'assignments' = 'curriculum';
 
   let shareOpen = false;
+  $: recipientOnly = course?.details?.visibility === 'Private' || course?.details?.enrollmentMode === 'InviteOnly';
   let requestedCourseKey = '';
   let courseLoading = true;
   let courseLoadError = '';
@@ -132,16 +133,7 @@
     enrolling = true; enrollmentError = ''; enrollmentNotice = '';
     try {
       const result = await coursesApi.enroll(courseId);
-      if (result.paymentRequired) {
-        const payment = await paymentsApi.initialize(courseId, `${window.location.origin}/marketplace`);
-        if (payment.enrollmentStatus === 'PendingApproval') {
-          enrollmentNotice = payment.message || 'Payment is confirmed and educator approval is pending.';
-          return;
-        }
-        if (!payment.checkoutUrl) throw new Error('The payment provider did not return a checkout URL.');
-        window.location.assign(payment.checkoutUrl);
-        return;
-      }
+      if (result.paymentRequired) throw new Error('Enrollment for paid courses is paused during early access.');
       enrollmentNotice = result.status === 'PendingApproval' ? 'Enrollment requested. Your educator must approve access before you can start.' : 'Enrollment saved.';
       await refreshCourse();
     } catch (cause) { enrollmentError = apiErrorMessage(cause, 'Could not enroll.'); }
@@ -414,6 +406,7 @@
     {#if view.kind === 'lesson' && activeLesson && activeModule && hasContentAccess}
       <LessonView
         lesson={activeLesson}
+        contentProtectionEnabled={course.details?.contentProtectionEnabled}
         moduleTitle={activeModule.title}
         readOnly={!canParticipate}
         completing={completingLessonId === activeLesson.id}
@@ -427,6 +420,7 @@
       {#key activeQuiz.id}
       <QuizView
         quiz={activeQuiz}
+        contentProtectionEnabled={course.details?.contentProtectionEnabled}
         moduleTitle={activeModule.title}
         readOnly={!canParticipate}
         on:back={backToOutline}
@@ -482,7 +476,7 @@
                     on:click={shareCourse}
                     title="Share course"
                     aria-label="Share course"
-                    disabled={!course.isPublished}
+                    disabled={!course.isPublished || (recipientOnly && !course.isOwner)}
                     class="w-9 h-9 rounded-full bg-ifa-card-muted border border-ifa-border flex items-center justify-center text-ifa-text-secondary hover:text-ifa-pine transition"
                   >
                     <Share2 class="w-4 h-4" />
@@ -530,7 +524,7 @@
                   {#if course.enrollmentStatus === 'PendingApproval' || course.enrollmentStatus === 'Active'}
                     <button type="button" on:click={refreshCourse} class="text-xs font-semibold text-ifa-pine underline">Refresh Access Status</button>
                   {:else}
-                    <button type="button" on:click={enroll} disabled={enrolling || $session.role === 'Educator'} style={`background-color: ${courseAccent}`} class="px-4 py-2.5 rounded-xl text-white text-xs font-bold inline-flex items-center gap-2 disabled:opacity-50">{#if enrolling}<Loader2 class="w-4 h-4 animate-spin" />{/if}{$session.role === 'Educator' ? 'Learner Account Required' : !$session.authenticated ? 'Sign In to Enroll' : course.details?.isPaid ? `Continue to Checkout (${course.details.currency || 'ETB'} ${course.details.priceAmount})` : course.details?.enrollmentMode === 'ApprovalRequired' ? 'Request Enrollment' : 'Enroll Free'}</button>
+                    <button type="button" on:click={enroll} disabled={enrolling || course.details?.isPaid || $session.role === 'Educator'} style={`background-color: ${courseAccent}`} class="px-4 py-2.5 rounded-xl text-white text-xs font-bold inline-flex items-center gap-2 disabled:opacity-50">{#if enrolling}<Loader2 class="w-4 h-4 animate-spin" />{/if}{course.details?.isPaid ? 'Enrollment paused' : $session.role === 'Educator' ? 'Learner Account Required' : !$session.authenticated ? 'Sign In to Enroll' : course.details?.enrollmentMode === 'ApprovalRequired' ? 'Request Enrollment' : 'Enroll Free'}</button>
                   {/if}
                 </div>
               {/if}
@@ -849,7 +843,9 @@
                     <div class="flex items-start justify-between gap-3">
                       <div>
                         <h4 class="text-sm font-bold text-ifa-text-primary">{a.title}</h4>
-                        <p class="text-xs text-ifa-text-secondary mt-1 whitespace-pre-wrap">{a.instructionsMarkdown}</p>
+                        <ProtectedCourseContent enabled={course.details?.contentProtectionEnabled}>
+                          <p class="text-xs text-ifa-text-secondary mt-1 whitespace-pre-wrap">{a.instructionsMarkdown}</p>
+                        </ProtectedCourseContent>
                         <p class="text-[11px] text-ifa-text-muted mt-2">
                           Max Score: {a.maxScore} pts · {a.dueDaysAfterEnrollment > 0 ? `Due: ${a.dueDaysAfterEnrollment} days from enrollment` : 'No deadline'}
                         </p>
@@ -935,5 +931,5 @@
 
   <CourseReviews courseId={course.id} canReview={canParticipate && !course.isOwner} />
 
-  <CourseShareDialog isOpen={shareOpen} courseId={course.id} courseTitle={course.title} on:close={() => (shareOpen = false)} />
+  <CourseShareDialog isOpen={shareOpen} privateInvite={recipientOnly} courseId={course.id} courseTitle={course.title} on:close={() => (shareOpen = false)} />
 {/if}

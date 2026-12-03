@@ -4,8 +4,10 @@ using System.Text.Json;
 using IFA.Application.Common.Interfaces;
 using IFA.Application.Common.Services;
 using IFA.Domain.Entities;
+using IFA.Infrastructure.Configuration;
 using IFA.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace IFA.Infrastructure.Services
 {
@@ -14,12 +16,18 @@ namespace IFA.Infrastructure.Services
         private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
         private readonly ApplicationDbContext _db;
         private readonly TimeProvider _timeProvider;
+        private readonly bool _paymentsEnabled;
 
-        public CourseReleaseService(ApplicationDbContext db, TimeProvider timeProvider)
+        public CourseReleaseService(ApplicationDbContext db, TimeProvider timeProvider, IOptions<FeatureOptions>? features = null)
         {
             _db = db;
             _timeProvider = timeProvider;
+            _paymentsEnabled = features?.Value.Payments == true;
         }
+
+        // A release published before the opt-in never inherits a later course setting.
+        public static bool ReadContentProtection(JsonElement snapshot) =>
+            snapshot.ValueKind == JsonValueKind.Object && snapshot.TryGetProperty("contentProtectionEnabled", out var flag) && flag.ValueKind == JsonValueKind.True;
 
         public async Task<CourseRelease> PublishAsync(
             Guid courseId,
@@ -47,6 +55,8 @@ namespace IFA.Infrastructure.Services
                 .SingleOrDefaultAsync(candidate => candidate.Id == courseId, cancellationToken)
                 ?? throw new InvalidOperationException("The course does not exist.");
             var errors = CoursePublication.Validate(course);
+            if (course.IsPaid && !_paymentsEnabled) errors.Add("Paid publishing is not available in early access.");
+            if (await StudioMaterials.PublicationBlockedAsync(_db, courseId, cancellationToken)) errors.Add("Finish material review and generation before publishing.");
             if (errors.Count > 0)
             {
                 throw new CourseReleaseValidationException(errors);
@@ -73,6 +83,7 @@ namespace IFA.Infrastructure.Services
                 course.RequirePassingQuizzes,
                 course.CourseAssistantEnabled,
                 course.AwardsCertificate,
+                course.ContentProtectionEnabled,
                 course.PassingScorePercentage,
                 course.MaxQuizAttempts,
                 course.Prerequisites,
@@ -175,10 +186,15 @@ namespace IFA.Infrastructure.Services
                 _db.ReleaseModules.Add(releasedModule);
                 foreach (var lesson in module.Lessons.OrderBy(lesson => lesson.LessonNumber))
                 {
-                    var assetIds = await _db.AssetReferences
-                        .Where(reference => reference.EntityType == nameof(Lesson) && reference.EntityId == lesson.Id)
-                        .Select(reference => reference.AssetId)
-                        .ToListAsync(cancellationToken);
+                    var used = LessonAssetLinks.Downloads(lesson.VideoUrl, lesson.CaptionUrl, lesson.ContentMarkdown).ToArray();
+                    var retained = await (from reference in _db.AssetReferences
+                        join asset in _db.Assets on reference.AssetId equals asset.Id
+                        where asset.WorkspaceId == course.WorkspaceId && asset.Purpose == "CourseMaterial" && asset.Status == AssetStatus.Clean
+                            && ((reference.EntityType == nameof(Lesson) && reference.EntityId == lesson.Id
+                                && ((reference.Purpose != "LessonVideo" && reference.Purpose != "LessonCaptions") || used.Contains(asset.Id)))
+                            || (reference.EntityType == nameof(Course) && reference.EntityId == course.Id && used.Contains(asset.Id)))
+                        select new { asset.Id, reference.EntityType, reference.Purpose }).ToListAsync(cancellationToken);
+                    var assetIds = retained.Where(r => r.EntityType == nameof(Lesson) || r.Purpose == $"Material:{r.Id}").Select(r => r.Id).Distinct().Order();
                     _db.ReleaseLessons.Add(new ReleaseLesson
                     {
                         ReleaseModuleId = releasedModule.Id,

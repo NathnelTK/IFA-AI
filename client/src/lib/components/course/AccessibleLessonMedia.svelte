@@ -47,11 +47,13 @@
   <section class="lesson-media" aria-labelledby="lesson-media-heading">
     <h3 id="lesson-media-heading" class="sr-only">Accessible lesson media</h3>
     {#if videoUrl}
-      <video bind:this={video} controls preload="metadata" playsinline aria-label={title}>
+      {#key videoUrl}
+      <video bind:this={video} controls preload="metadata" playsinline crossorigin={captionUrl ? 'anonymous' : undefined} aria-label={title}>
         <source src={videoUrl} />
         {#if captionUrl}<track kind="captions" src={captionUrl} srclang={transcriptLanguage} label={`${transcriptLanguage.toUpperCase()} captions`} default />{/if}
         Your browser does not support HTML video. <a href={videoUrl}>Download the video</a>.
       </video>
+      {/key}
     {:else if youTubeVideoId}
       <div class="youtube"><iframe src={`https://www.youtube-nocookie.com/embed/${youTubeVideoId}?cc_load_policy=1&hl=${encodeURIComponent(transcriptLanguage)}`} {title} loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe></div>
     {/if}

@@ -20,7 +20,7 @@
   import { tick } from 'svelte';
   import { sidebarOpen, closeSidebar } from '$lib/stores/uiStore';
   import { session, setActiveWorkspace } from '$lib/stores/sessionStore';
-  import { managedPresenceKind } from '$lib/publicPresence';
+  import { canEditPrivatePresence, managedPresenceKind } from '$lib/publicPresence';
 
   export let activeTab = 'home';
   export let mode: 'learner' | 'studio' = 'learner';
@@ -54,8 +54,7 @@
     { id: 'studio-create', label: 'Create course', icon: Plus, href: '/studio/create' },
     { id: 'studio-analytics', label: 'Analytics', icon: BarChart3, href: '/studio/analytics' },
     ...(management === 'Organization' ? [{ id: 'studio-team', label: 'Team & roles', icon: Users, href: '/studio/team' }] : []),
-    ...(management && $session.studioFeatures.publicPresence ? [{ id: 'studio-site', label: isOrganization ? 'Organization site' : 'Public profile', icon: Globe2, href: '/studio/site' }] : []),
-    { id: 'research', label: 'Research', icon: Search, href: '/research' },
+    ...((management || canEditPrivatePresence(activeWorkspace, $session.earlyAccessWorkspaceId)) && $session.studioFeatures.publicPresence ? [{ id: 'studio-site', label: isOrganization ? 'Organization site' : 'Public profile', icon: Globe2, href: '/studio/site' }] : []),
     { id: 'studio-settings', label: 'Studio settings', icon: Settings, href: '/studio/settings' }
   ];
 

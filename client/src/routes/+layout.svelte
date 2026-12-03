@@ -34,15 +34,20 @@
     currentPath.startsWith('/forgot-password') ||
     currentPath.startsWith('/reset-password') ||
     currentPath.startsWith('/apply/educator') ||
+    currentPath === '/onboarding/educator' ||
     currentPath.startsWith('/auth/callback') ||
     currentPath.startsWith('/certificates/verify/') ||
     currentPath.startsWith('/sso') ||
     currentPath === '/chat';
   $: isPublicBrowse = currentPath === '/marketplace' || /^\/courses\/[^/]+$/.test(currentPath) || currentPath.startsWith('/courses/join/');
-  $: requiresAuthStandalone = currentPath.startsWith('/apply/educator');
+  $: requiresAuthStandalone = currentPath.startsWith('/apply/educator') || currentPath === '/onboarding/educator';
   $: studioRoute = currentPath.startsWith('/studio');
   $: hasEducatorCapability = $session.roles.includes('Educator');
   $: educatorVerificationRequired = $session.educatorVerificationRequired;
+  $: earlyStudio = !!$session.earlyAccessWorkspaceId && (currentPath === '/studio/create' || currentPath === '/studio/site');
+  $: pendingHome = $session.educatorOnboardingRequired ? '/onboarding/educator' : $session.earlyAccessWorkspaceId ? '/studio/create' : '/apply/educator';
+  $: openingEducatorHome = $session.authenticated && !hasEducatorCapability && !earlyStudio && currentPath !== pendingHome
+    && (studioRoute || (educatorVerificationRequired && !isAuthOrStandalone && !isPublicBrowse));
   $: learnerOnlyRoute = currentPath.startsWith('/app')
     || currentPath.startsWith('/home')
     || currentPath.startsWith('/progress')
@@ -65,11 +70,8 @@
   $: if (browser && $session.ready && !$session.authenticated && ((!isAuthOrStandalone && !isPublicBrowse) || requiresAuthStandalone)) {
     void goto(`/login?redirect=${encodeURIComponent($page.url.pathname + $page.url.search)}`);
   }
-  $: if (browser && $session.ready && $session.authenticated && studioRoute && !hasEducatorCapability) {
-    void goto('/apply/educator', { replaceState: true });
-  }
-  $: if (browser && $session.ready && $session.authenticated && educatorVerificationRequired && !currentPath.startsWith('/apply/educator')) {
-    void goto('/apply/educator', { replaceState: true });
+  $: if (browser && $session.ready && openingEducatorHome) {
+    void goto(pendingHome, { replaceState: true });
   }
   $: if (browser && $session.ready && $session.authenticated && hasEducatorCapability && (!$session.studioFeatures.unifiedAuthoring || $session.workspaces?.some((workspace) => workspace.status === 'Verified')) && currentPath.startsWith('/apply/educator')) {
     void goto('/studio/courses', { replaceState: true });
@@ -88,7 +90,7 @@
     resetCourses();
     resetDashboard();
   }
-  $: if (browser && $session.authenticated && $session.learnerId && appearanceFor !== $session.learnerId) {
+  $: if (browser && $session.authenticated && !educatorVerificationRequired && $session.learnerId && appearanceFor !== $session.learnerId) {
     appearanceFor = $session.learnerId;
     const learnerId = $session.learnerId;
     void settingsApi.get().then((settings) => {
@@ -102,7 +104,7 @@
       });
     }).catch(() => undefined);
   }
-  $: if (browser && $session.authenticated && $session.learnerId && hydratedFor !== $session.learnerId) {
+  $: if (browser && $session.authenticated && !educatorVerificationRequired && $session.learnerId && hydratedFor !== $session.learnerId) {
     hydratedFor = $session.learnerId;
     const learnerId = $session.learnerId;
     void (async () => {
@@ -116,6 +118,14 @@
   <div class="min-h-screen flex items-center justify-center bg-ifa-bg text-ifa-text-secondary text-sm">
     <p>{$session.ready ? 'Redirecting to sign in…' : 'Loading Witforge…'}</p>
   </div>
+{:else if openingEducatorHome}
+  <p role="status" class="p-5 text-sm">Opening your teaching workspace...</p>
+{:else if earlyStudio && !hasEducatorCapability}
+  <header class="flex flex-wrap items-center justify-between gap-4 border-b border-ifa-border px-5 py-4 text-sm">
+    <strong>Witforge Studio</strong>
+    <nav aria-label="Private workspace" class="flex flex-wrap gap-4"><a href="/studio/create">Course drafts</a>{#if $session.studioFeatures.publicPresence}<a href="/studio/site">Draft profile or site</a>{/if}<a href="/apply/educator">Verification</a></nav>
+  </header>
+  <slot />
 {:else if isAuthOrStandalone}
   <slot />
 {:else if !$session.authenticated && isPublicBrowse}

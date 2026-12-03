@@ -48,7 +48,7 @@ namespace IFA.API.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> ActiveForCourse(Guid courseId, CancellationToken cancellationToken)
         {
-            if (!_features.Offers) return NotFound();
+            if (!_features.Payments || !_features.Offers) return NotFound();
             var now = UtcNow();
             var offer = await _db.CourseOffers
                 .Where(candidate => candidate.CourseId == courseId
@@ -67,7 +67,7 @@ namespace IFA.API.Controllers
             [FromBody] SaveOfferRequest request,
             CancellationToken cancellationToken)
         {
-            if (!_features.Offers) return NotFound();
+            if (!_features.Payments || !_features.Offers) return NotFound();
             var accountId = await GetCurrentLearnerIdAsync(_db);
             if (!await _authorization.CanManageCourseAsync(accountId, courseId, cancellationToken)) return Forbid();
             if (decimal.Round(request.PriceAmount, 2) != request.PriceAmount

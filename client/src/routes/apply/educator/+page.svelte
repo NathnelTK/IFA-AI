@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { apiErrorMessage, workspacesApi } from '$lib/api';
-  import { refreshSession, signOut } from '$lib/stores/sessionStore';
+  import { refreshSession, session, signOut } from '$lib/stores/sessionStore';
 
   type ApplicationStatus = Awaited<ReturnType<typeof workspacesApi.myApplication>>;
 
@@ -46,7 +46,7 @@
         : type === 'Individual'
           ? await workspacesApi.createIndividualApplication({ displayName, title, bio, evidenceJson })
           : await workspacesApi.createOrganizationApplication({ displayName, title, bio, evidenceJson });
-      await workspacesApi.submitApplication(draft.id);
+      await workspacesApi.submitApplication(draft.id, application?.status === 'Draft' ? evidenceJson : undefined);
       application = await workspacesApi.myApplication();
       message = 'Your educator verification application was submitted for review.';
     } catch (cause) {
@@ -72,14 +72,15 @@
   <section class="mx-auto mt-8 max-w-2xl rounded-2xl border border-ifa-border bg-ifa-card p-6 shadow-sm sm:p-8">
     <p class="text-xs font-bold uppercase tracking-[0.18em] text-ifa-pine">Educator verification</p>
     <h1 class="mt-2 text-3xl font-bold text-ifa-text-primary">Create a trusted teaching workspace</h1>
-    <p class="mt-3 text-sm leading-relaxed text-ifa-text-secondary">Applications are reviewed before course authoring and public educator capabilities are enabled.</p>
+    <p class="mt-3 text-sm leading-relaxed text-ifa-text-secondary">Applications are reviewed before publishing, team management and the full educator studio are enabled.</p>
+    {#if $session.earlyAccessWorkspaceId}<a class="mt-3 inline-block font-semibold underline" href="/studio/create">Continue working on private drafts</a>{/if}
 
     {#if loading}
       <p role="status" class="mt-8 text-sm text-ifa-text-secondary">Loading verification status…</p>
     {:else if application?.status === 'PendingReview'}
       <div class="mt-8 rounded-2xl border border-ifa-border bg-ifa-card-muted p-5">
         <p class="text-sm font-bold text-ifa-text-primary">Application under review</p>
-        <p class="mt-2 text-sm leading-relaxed text-ifa-text-secondary">Your learning and teaching tools stay locked while the review is in progress. You will enter Educator Studio directly after approval.</p>
+        <p class="mt-2 text-sm leading-relaxed text-ifa-text-secondary">Public and team tools remain locked during review. After approval, sign in again to enter the full Educator Studio.</p>
         {#if message}<p role="status" class="mt-3 text-sm font-semibold text-ifa-pine">{message}</p>{/if}
         <button type="button" on:click={loadApplication} class="mt-4 rounded-xl border border-ifa-border px-4 py-2 text-xs font-bold">Refresh status</button>
       </div>
@@ -90,6 +91,9 @@
       </div>
     {:else}
     <form class="mt-8 space-y-5" on:submit|preventDefault={submit}>
+      {#if application?.status === 'Draft'}
+        <p class="font-semibold">Request verification for {application.name}</p>
+      {:else}
       <fieldset>
         <legend class="text-sm font-semibold">Workspace type</legend>
         <div class="mt-2 flex gap-3">
@@ -103,6 +107,7 @@
       <input id="educator-title" bind:value={title} maxlength="200" class="w-full rounded-xl border border-ifa-border bg-ifa-card-muted px-4 py-3" />
       <label class="block text-sm font-semibold" for="educator-bio">Teaching background</label>
       <textarea id="educator-bio" bind:value={bio} maxlength="4000" rows="5" class="w-full rounded-xl border border-ifa-border bg-ifa-card-muted px-4 py-3"></textarea>
+      {/if}
       <label class="block text-sm font-semibold" for="educator-evidence">Evidence links <span class="font-normal text-ifa-text-muted">(one per line)</span></label>
       <textarea id="educator-evidence" bind:value={evidence} rows="4" placeholder="https://…" class="w-full rounded-xl border border-ifa-border bg-ifa-card-muted px-4 py-3"></textarea>
       {#if message}<p role="status" class="rounded-xl bg-ifa-pine/10 p-3 text-sm text-ifa-pine">{message}</p>{/if}

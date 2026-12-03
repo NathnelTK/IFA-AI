@@ -171,6 +171,14 @@ namespace IFA.Infrastructure.Services
                     case "workspace.invitation.email":
                         await DeliverWorkspaceInvitationAsync(scope.ServiceProvider, message, stoppingToken);
                         break;
+                    case CourseInvitationEmail.MessageType:
+                        await CourseInvitationEmail.DeliverAsync(db, message,
+                            scope.ServiceProvider.GetRequiredService<ITransactionalEmailService>(),
+                            scope.ServiceProvider.GetRequiredService<IApplicationSecretProtector>(),
+                            scope.ServiceProvider.GetRequiredService<IOptions<EmailOptions>>().Value,
+                            scope.ServiceProvider.GetRequiredService<IOptions<AuthOptions>>().Value, stoppingToken);
+                        message.PayloadJson = "{}";
+                        break;
                     case "course.release.published":
                         await MaterializeReleaseNotificationAsync(db, message, stoppingToken);
                         break;
@@ -211,12 +219,12 @@ namespace IFA.Infrastructure.Services
             }
         }
 
-        private static async Task DeliverAuthEmailAsync(
+        internal static async Task DeliverAuthEmailAsync(
             IServiceProvider services,
             OutboxMessage message,
             CancellationToken cancellationToken)
         {
-            var payload = JsonSerializer.Deserialize<AuthEmailPayload>(message.PayloadJson)
+            var payload = JsonSerializer.Deserialize<AuthEmailPayload>(message.PayloadJson, JsonSerializerOptions.Web)
                 ?? throw new InvalidOperationException("The authentication email payload is invalid.");
             var protector = services.GetRequiredService<IApplicationSecretProtector>();
             var email = services.GetRequiredService<ITransactionalEmailService>();
@@ -239,7 +247,7 @@ namespace IFA.Infrastructure.Services
             OutboxMessage message,
             CancellationToken cancellationToken)
         {
-            var payload = JsonSerializer.Deserialize<WorkspaceInvitationEmailPayload>(message.PayloadJson)
+            var payload = JsonSerializer.Deserialize<WorkspaceInvitationEmailPayload>(message.PayloadJson, JsonSerializerOptions.Web)
                 ?? throw new InvalidOperationException("The workspace invitation payload is invalid.");
             var protector = services.GetRequiredService<IApplicationSecretProtector>();
             var email = services.GetRequiredService<ITransactionalEmailService>();

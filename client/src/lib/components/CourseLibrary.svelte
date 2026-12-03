@@ -12,7 +12,7 @@
     : course.enrollmentStatus === 'PendingApproval'
       ? 'Awaiting Approval'
       : course.enrollmentStatus === 'PendingPayment'
-        ? 'Continue Checkout'
+        ? 'Enrollment paused'
         : course.isOwner ? 'Preview' : course.status === 'completed' ? 'Review Course' : 'Continue';
 </script>
 

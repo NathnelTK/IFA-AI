@@ -37,6 +37,7 @@ namespace IFA.Infrastructure.Data.Configurations
             builder.Property(c => c.RequirePassingQuizzes).HasDefaultValue(true);
             builder.Property(c => c.CourseAssistantEnabled).HasDefaultValue(true);
             builder.Property(c => c.AwardsCertificate).HasDefaultValue(true);
+            builder.Property(c => c.ContentProtectionEnabled).HasDefaultValue(false);
             builder.Property(c => c.AccentColor).HasMaxLength(16).HasDefaultValue("#1B3D2F");
             builder.Property(c => c.ThemeMode).HasMaxLength(32).HasDefaultValue("pine");
             builder.Property(c => c.AppearanceJson).HasColumnType("jsonb");

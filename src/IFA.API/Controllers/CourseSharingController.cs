@@ -22,10 +22,12 @@ namespace IFA.API.Controllers
         }
 
         [HttpPost("share")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("notifications")]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         public async Task<ActionResult<ShareCourseResult>> ShareCourse(ShareCourseCommand command, CancellationToken ct)
         {
             command.SharedByLearnerId = await GetCurrentLearnerIdAsync(_context);
-            var result = await _courseSharingService.ShareCourseAsync(command);
+            var result = await _courseSharingService.ShareCourseAsync(command, ct);
             return Ok(result);
         }
 

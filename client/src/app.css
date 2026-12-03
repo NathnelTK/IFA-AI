@@ -590,6 +590,18 @@ html[data-reduced-motion='true'] *::after {
   border-inline-start-color: var(--wf-brand) !important;
 }
 
+/* Studio follows the paper-and-ink palette, including nested curriculum forms. */
+.dark .studio-shell.bg-ifa-bg,
+.dark .studio-shell :is(.bg-ifa-bg, .bg-ifa-bg\/50) { background-color: var(--wf-surface-canvas) !important; }
+.dark .studio-shell :is(.bg-ifa-card, .bg-ifa-card\/80) { background-color: var(--wf-surface-raised) !important; }
+.dark .studio-shell :is(.bg-ifa-card-muted, .bg-ifa-card-muted\/40, .bg-ifa-card-muted\/50, .bg-ifa-card-muted\/60) { background-color: var(--wf-surface-muted) !important; }
+.dark .studio-shell .border-ifa-border { border-color: var(--wf-border) !important; }
+.dark .studio-shell .text-ifa-text-primary { color: var(--wf-text) !important; }
+.dark .studio-shell :is(.text-ifa-text-muted, .text-ifa-text-secondary) { color: var(--wf-text-muted) !important; }
+.dark .studio-shell :is(input:not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']), textarea, select) {
+  color: var(--wf-text) !important; background-color: var(--wf-surface-canvas) !important; border-color: var(--wf-border) !important;
+}
+
 /* A course-selected appearance is independent from the surrounding app theme. */
 .dark .course-theme[data-custom='true'] .bg-ifa-card,
 .dark .release-grid[data-custom='true'] .bg-ifa-card {

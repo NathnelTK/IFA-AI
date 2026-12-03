@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
+import type { OrganizationPageDraft, OrganizationSiteDraft } from '../src/lib/publicPresence';
 
 const solo = { id: '00000000-0000-4000-8000-000000000002', name: 'Ada Solo', slug: 'ada-solo', type: 'Individual', role: 'Owner', status: 'Verified' };
 const org = { ...solo, id: '00000000-0000-4000-8000-000000000001', name: 'Field Lab', slug: 'field-lab', type: 'Organization', role: 'Admin' };
@@ -117,9 +118,93 @@ test('direct management routes do not request data for instructors or suspended 
 	await expect(page.getByRole('link', { name: 'Public profile' })).toHaveCount(0);
 });
 
+test('new organization can write distinct pages, publish them, and edit just one after reloading', async ({ educatorPage: page }) => {
+	await session(page, [org]);
+	const root = management(org.id);
+	let site: OrganizationSiteDraft | null = null;
+	const pages = new Map<string, OrganizationPageDraft>();
+	const writes: string[] = [];
+	await page.route(`${root}/presence`, (route) => route.fulfill({ json: { kind: 'Organization', site, pages: [...pages.values()] } }));
+	await page.route(`${root}/organization-site`, (route) => {
+		site = { ...route.request().postDataJSON(), isPublished: site?.isPublished ?? false };
+		return route.fulfill({ json: site });
+	});
+	await page.route(`${root}/organization-site/pages`, (route) => {
+		const draft: OrganizationPageDraft = route.request().postDataJSON();
+		writes.push(draft.pageType);
+		pages.set(draft.pageType, draft);
+		return route.fulfill({ json: draft });
+	});
+	await page.route(`${root}/organization-site/publish`, (route) => {
+		expect([...pages.keys()]).toEqual(['Home', 'About', 'Courses', 'Instructors']);
+		site!.isPublished = true;
+		return route.fulfill({ status: 204 });
+	});
+	await page.goto('/studio/site');
+	const editor = page.getByRole('region', { name: 'Site pages' });
+	const bodies = { Home: 'Welcome to our field station.', About: 'Our school studies alpine watersheds.', Courses: 'Start with the sampling workshop.' };
+	for (const [name, body] of Object.entries(bodies)) {
+		await editor.getByRole('button', { name, exact: true }).click();
+		await editor.getByLabel('Page heading').fill(`${name}: Field Lab`);
+		await editor.getByLabel('Page text').fill(body);
+	}
+	await editor.getByRole('button', { name: 'Instructors' }).click();
+	await expect(editor.getByRole('link', { name: 'Manage team and invitations' })).toHaveAttribute('href', '/studio/team');
+	await expect(page.getByText(/custom domain/i)).toHaveCount(0);
+	await page.getByRole('button', { name: 'Publish', exact: true }).click();
+	await expect(page.getByRole('link', { name: 'Open published organization site' })).toHaveAttribute('href', '/org/field-lab');
+	for (const [name, body] of Object.entries(bodies)) {
+		const draft = pages.get(name)!;
+		expect(draft.isVisible).toBe(true);
+		expect(JSON.parse(draft.schemaJson).sections).toContainEqual({ type: 'richText', body });
+	}
+	expect(JSON.parse(pages.get('Courses')!.schemaJson).sections).toContainEqual({ type: 'courseGrid', heading: 'Published courses' });
+	expect(JSON.parse(pages.get('Instructors')!.schemaJson).sections).toContainEqual({ type: 'instructorGrid', heading: 'Teaching team' });
+	await page.reload();
+	await editor.getByRole('button', { name: 'About', exact: true }).click();
+	await expect(editor.getByLabel('Page text')).toHaveValue(bodies.About);
+	await editor.getByLabel('Navigation title').fill('Our story');
+	await editor.getByLabel('Navigation order').fill('6');
+	await page.getByRole('button', { name: 'Save changes' }).click();
+	await expect(page.getByRole('status')).toContainText('Public changes saved');
+	expect(writes).toEqual(['Home', 'About', 'Courses', 'Instructors', 'About']);
+	expect(pages.get('About')).toMatchObject({ title: 'Our story', navigationOrder: 6, isVisible: true });
+});
+
 test('a disabled public presence feature never opens an empty editor', async ({ educatorPage: page }) => {
 	await session(page, [solo], false);
 	await page.goto('/studio/site');
 	await expect(page.getByText('Public presence is not enabled for this deployment.')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Save draft' })).toHaveCount(0);
+});
+
+test('onboarding owner can save a private organization site without public URL, team or publish controls', async ({ educatorPage: page }) => {
+	const workspace = { ...org, role: 'Owner', status: 'Draft' };
+	await page.route('**/api/auth/me', (route) => route.fulfill({ json: {
+		id: 'new-educator', name: 'New educator', role: 'Learner', accountType: 'Educator', roles: ['Learner'],
+		educatorVerificationRequired: true, earlyAccessWorkspaceId: workspace.id, workspaces: [workspace],
+		studioFeatures: { unifiedAuthoring: true, publicPresence: true, assetUploads: false }
+	} }));
+	const root = management(workspace.id);
+	await page.route(`${root}/presence`, (route) => route.fulfill({ json: { kind: 'Organization', site: null, pages: [] } }));
+	await page.route(`${root}/organization-site`, (route) => {
+		const body = route.request().postDataJSON();
+		expect(body.slug).toBe(workspace.slug);
+		return route.fulfill({ json: { ...body, isPublished: false } });
+	});
+	const saved: string[] = [];
+	await page.route(`${root}/organization-site/pages`, (route) => {
+		const body = route.request().postDataJSON();
+		saved.push(body.pageType);
+		return route.fulfill({ json: body });
+	});
+	await page.goto('/studio/site');
+	await expect(page.getByText(/These changes are private/)).toBeVisible();
+	await expect(page.getByLabel('Organization site URL')).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Publish', exact: true })).toHaveCount(0);
+	await page.getByRole('button', { name: 'Instructors', exact: true }).click();
+	await expect(page.getByRole('link', { name: 'Manage team and invitations' })).toHaveCount(0);
+	await page.getByRole('button', { name: 'Save draft' }).click();
+	await expect(page.getByRole('status')).toContainText('not public yet');
+	expect(saved).toEqual(['Home', 'About', 'Courses', 'Instructors']);
 });

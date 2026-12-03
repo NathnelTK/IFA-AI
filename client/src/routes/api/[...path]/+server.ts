@@ -1,15 +1,11 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { env } from '$env/dynamic/private';
 import { error, json, type RequestHandler } from '@sveltejs/kit';
 
-const SESSION_COOKIE = '__Host-witforge-session';
-const DEV_SESSION_COOKIE = 'witforge-session';
+import { SESSION_COOKIE, DEV_SESSION_COOKIE, CSRF_COOKIE, isLocalhost, signBffRequest, setSessionCookies, type SiteClass } from '$lib/server/bff';
 const LEGACY_COOKIE = '__Host-witforge-legacy';
 const DEV_LEGACY_COOKIE = 'witforge-legacy';
-const CSRF_COOKIE = 'witforge-csrf';
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
-type SiteClass = 'Auth' | 'App' | 'Public';
 
 const APP_PREFIXES = new Set([
 	'activity',
@@ -49,6 +45,7 @@ const APP_PREFIXES = new Set([
 
 const AUTH_PATHS = new Set([
 	'auth/register',
+	'auth/providers',
 	'auth/login',
 	'auth/login/mfa',
 	'auth/logout',
@@ -100,40 +97,8 @@ async function proxy(event: Parameters<RequestHandler>[0]): Promise<Response> {
 	target.search = event.url.search;
 	const headers = forwardedHeaders(event.request.headers);
 	const workspace = safeWorkspace(event.request.headers.get('x-witforge-workspace'));
-	headers.set('x-witforge-host', event.url.hostname);
-	headers.set('x-witforge-site', site);
-	const secret = env.BFF_INTERNAL_SECRET;
-	if (sessionToken && (!secret || secret.length < 32)) throw error(503, 'The session gateway is not configured');
-	if (secret && secret.length >= 32) {
-		const timestamp = Math.floor(Date.now() / 1000).toString();
-		const nonce = randomBytes(18).toString('base64url');
-		let clientAddress = 'unknown';
-		try {
-			clientAddress = event.getClientAddress();
-		} catch {
-			clientAddress = event.request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
-		}
-		const clientKey = createHmac('sha256', secret).update(`client:${clientAddress}`).digest('base64url');
-		const pathAndQuery = `${target.pathname}${target.search}`;
-		const canonical = [
-			event.request.method.toUpperCase(),
-			pathAndQuery,
-			timestamp,
-			nonce,
-			event.url.hostname.toLowerCase(),
-			site,
-			workspace,
-			clientKey,
-			sessionToken
-		].join('\n');
-		if (sessionToken) headers.set('x-witforge-session', sessionToken);
-		headers.set('x-witforge-client-key', clientKey);
-		headers.set('x-witforge-timestamp', timestamp);
-		headers.set('x-witforge-nonce', nonce);
-		headers.set('x-witforge-signature', createHmac('sha256', secret).update(canonical).digest('base64url'));
-		if (workspace) headers.set('x-witforge-workspace', workspace);
-		if (csrfCookie && UNSAFE_METHODS.has(event.request.method)) headers.set('x-csrf-token', csrfCookie);
-	}
+	signBffRequest(event, headers, target, event.request.method, site, sessionToken, workspace,
+		UNSAFE_METHODS.has(event.request.method) ? csrfCookie : '');
 
 	const legacyAuthorization = event.request.headers.get('authorization');
 	if (!sessionToken && legacyToken) {
@@ -162,7 +127,6 @@ async function proxy(event: Parameters<RequestHandler>[0]): Promise<Response> {
 		const payload = JSON.parse(responseText) as Record<string, unknown>;
 		if (typeof payload.sessionToken === 'string' && typeof payload.csrfToken === 'string') {
 			setSessionCookies(event, payload.sessionToken, payload.csrfToken, dev);
-			event.cookies.delete(legacyCookieName, { path: '/' });
 			delete payload.sessionToken;
 			delete payload.csrfToken;
 			return json(payload, { status: upstream.status, headers: safeResponseHeaders(upstream.headers) });
@@ -218,7 +182,8 @@ function allowed(site: SiteClass, method: string, path: string): boolean {
 
 function normalizePath(value: string): string {
 	const decoded = decodeURIComponent(value).replace(/^\/+|\/+$/g, '');
-	if (!decoded || decoded.includes('..') || decoded.includes('\\')) throw error(404, 'Not found');
+	if (!decoded || decoded.includes('..') || /[\\%?#\u0000-\u001f\u007f]/u.test(decoded)
+		|| decoded.split('/').some((part) => !part || part === '.')) throw error(404, 'Not found');
 	return decoded;
 }
 
@@ -252,28 +217,6 @@ function safeResponseHeaders(source: Headers): Headers {
 	return headers;
 }
 
-function setSessionCookies(
-	event: Parameters<RequestHandler>[0],
-	sessionToken: string,
-	csrfToken: string,
-	dev: boolean
-): void {
-	event.cookies.set(dev ? DEV_SESSION_COOKIE : SESSION_COOKIE, sessionToken, {
-		path: '/',
-		httpOnly: true,
-		secure: !dev,
-		sameSite: 'lax',
-		maxAge: 60 * 60 * 12
-	});
-	event.cookies.set(CSRF_COOKIE, csrfToken, {
-		path: '/',
-		httpOnly: false,
-		secure: !dev,
-		sameSite: 'lax',
-		maxAge: 60 * 60 * 12
-	});
-}
-
 function constantTimeEqual(left: string, right: string): boolean {
 	const a = Buffer.from(left);
 	const b = Buffer.from(right);
@@ -287,14 +230,11 @@ function safeWorkspace(value: string | null): string {
 }
 
 function isSessionIssuingPath(path: string): boolean {
+	path = path.toLowerCase();
 	return path === 'auth/register'
 		|| path === 'auth/login'
 		|| path === 'auth/login/mfa'
 		|| path === 'auth/legacy-exchange'
 		|| path === 'auth/demo-login'
 		|| path === 'sso/token';
-}
-
-function isLocalhost(hostname: string): boolean {
-	return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }

@@ -16,6 +16,10 @@ namespace IFA.Infrastructure.Data.Configurations
             builder.Property(l => l.PasswordHash).HasMaxLength(512);
             builder.Property(l => l.Role).HasMaxLength(64).HasDefaultValue("Learner");
             builder.Property(l => l.RegistrationIntent).HasMaxLength(16).HasDefaultValue("Learner");
+            builder.Property(l => l.GoogleSubject).HasMaxLength(255);
+            builder.HasIndex(l => l.GoogleSubject).IsUnique();
+            builder.Property(l => l.EducatorOnboardingPending).HasDefaultValue(false).IsConcurrencyToken();
+            builder.HasOne<EducatorWorkspace>().WithMany().HasForeignKey(l => l.EarlyAccessWorkspaceId).OnDelete(DeleteBehavior.SetNull);
             builder.Property(l => l.AvatarUrl).HasMaxLength(512);
             builder.Property(l => l.OverallProgress).HasDefaultValue(0);
             builder.Property(l => l.AuthorizationVersion).HasDefaultValue(0L);

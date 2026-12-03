@@ -56,6 +56,8 @@ namespace IFA.API.Controllers
             {
                 return Ok(module);
             }
+            if (await _context.AuthoringProjects.AnyAsync(p => p.CourseId == module.CourseId && p.Mode == AuthoringMode.Materials, cancellationToken))
+                return Conflict(new { message = "Use the material draft's outline approval or retry action to generate lessons from its reviewed sources." });
             if (module.Lessons.Count > 0 || module.Quizzes.Count > 0)
             {
                 return Conflict(new { message = "This module already has content. Review it instead of appending generated content." });

@@ -3,9 +3,11 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using IFA.API.Authentication;
 using IFA.Application.Common.Interfaces;
 using IFA.Domain.Entities;
 using IFA.Infrastructure.Configuration;
+using IFA.Infrastructure.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -79,10 +81,11 @@ namespace IFA.API.Controllers
         }
 
         [HttpGet("workspaces/{workspaceId:guid}/presence")]
+        [AllowPendingEducator]
         public async Task<IActionResult> GetPresence(Guid workspaceId, CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            var type = await ManagedWorkspaceTypeAsync(workspaceId, cancellationToken);
+            var type = (await ManagedWorkspaceAsync(workspaceId, cancellationToken, allowPrivateDraft: true))?.Type;
             if (!type.HasValue) return Forbid();
             if (type == EducatorWorkspaceType.Individual)
             {
@@ -101,13 +104,16 @@ namespace IFA.API.Controllers
         }
 
         [HttpPut("workspaces/{workspaceId:guid}/educator-profile")]
+        [AllowPendingEducator]
         public async Task<IActionResult> SaveEducatorProfile(
             Guid workspaceId,
             [FromBody] EducatorProfileRequest request,
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Individual, cancellationToken) is { } denied) return denied;
+            var workspace = await ManagedWorkspaceAsync(workspaceId, cancellationToken, allowPrivateDraft: true);
+            if (RequireType(workspace, EducatorWorkspaceType.Individual) is { } denied) return denied;
+            if (workspace!.Status != EducatorWorkspaceStatus.Verified && (request.Slug != workspace.Slug || request.PhotoAssetId.HasValue)) return Forbid();
             var slug = NormalizeSlug(request.Slug);
             if (slug == null || !ValidJson(request.ThemeJson, JsonValueKind.Object)
                 || !ValidJson(request.ExpertiseJson, JsonValueKind.Array, items => items.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String)))
@@ -173,13 +179,16 @@ namespace IFA.API.Controllers
         }
 
         [HttpPut("workspaces/{workspaceId:guid}/organization-site")]
+        [AllowPendingEducator]
         public async Task<IActionResult> SaveOrganizationSite(
             Guid workspaceId,
             [FromBody] OrganizationSiteRequest request,
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
+            var workspace = await ManagedWorkspaceAsync(workspaceId, cancellationToken, allowPrivateDraft: true);
+            if (RequireType(workspace, EducatorWorkspaceType.Organization) is { } denied) return denied;
+            if (workspace!.Status != EducatorWorkspaceStatus.Verified && (request.Slug != workspace.Slug || request.LogoAssetId.HasValue)) return Forbid();
             var slug = NormalizeSlug(request.Slug);
             if (slug == null || !ValidJson(request.ThemeJson, JsonValueKind.Object) || !ValidJson(request.SeoJson, JsonValueKind.Object))
                 return BadRequest(new { message = "The organization site fields are invalid." });
@@ -214,13 +223,14 @@ namespace IFA.API.Controllers
         }
 
         [HttpPut("workspaces/{workspaceId:guid}/organization-site/pages")]
+        [AllowPendingEducator]
         public async Task<IActionResult> SaveOrganizationPage(
             Guid workspaceId,
             [FromBody] OrganizationPageRequest request,
             CancellationToken cancellationToken)
         {
             if (!_features.PublicPresence) return NotFound();
-            if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
+            if (RequireType(await ManagedWorkspaceAsync(workspaceId, cancellationToken, allowPrivateDraft: true), EducatorWorkspaceType.Organization) is { } denied) return denied;
             if (!Enum.TryParse<OrganizationPageType>(request.PageType, true, out var pageType) || !Enum.IsDefined(pageType)
                 || !ValidPageSchema(pageType, request.SchemaJson))
                 return BadRequest(new { message = "The bounded organization page schema is invalid." });
@@ -272,7 +282,7 @@ namespace IFA.API.Controllers
             [FromBody] DomainRequest request,
             CancellationToken cancellationToken)
         {
-            if (!_features.CustomDomains) return NotFound();
+            if (!_features.PublicPresence || !_features.CustomDomains) return NotFound();
             if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
             var host = NormalizeHost(request.Host);
             if (host == null || IsFirstPartyHost(host)) return BadRequest(new { message = "Use an exact custom hostname outside Witforge-owned domains." });
@@ -314,7 +324,7 @@ namespace IFA.API.Controllers
             [FromBody] ExternalWebsiteRequest request,
             CancellationToken cancellationToken)
         {
-            if (!_features.PublicPresence) return NotFound();
+            if (!_features.PublicPresence || !_features.CustomDomains) return NotFound();
             if (await RequireTypeAsync(workspaceId, EducatorWorkspaceType.Organization, cancellationToken) is { } denied) return denied;
             if (!Uri.TryCreate(request.Url, UriKind.Absolute, out var uri)
                 || uri.Scheme != "https"
@@ -346,19 +356,27 @@ namespace IFA.API.Controllers
             });
         }
 
-        private async Task<EducatorWorkspaceType?> ManagedWorkspaceTypeAsync(Guid workspaceId, CancellationToken cancellationToken)
+        private async Task<EducatorWorkspace?> ManagedWorkspaceAsync(Guid workspaceId, CancellationToken cancellationToken, bool allowPrivateDraft = false)
         {
             var accountId = await GetCurrentLearnerIdAsync(_db);
-            if (!await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken)) return null;
-            return await _db.EducatorWorkspaces.Where(workspace => workspace.Id == workspaceId && workspace.Status == EducatorWorkspaceStatus.Verified)
-                .Select(workspace => (EducatorWorkspaceType?)workspace.Type).SingleOrDefaultAsync(cancellationToken);
+            if (await _authorization.CanManageWorkspaceAsync(accountId, workspaceId, cancellationToken))
+                return await _db.EducatorWorkspaces.SingleOrDefaultAsync(workspace => workspace.Id == workspaceId && workspace.Status == EducatorWorkspaceStatus.Verified, cancellationToken);
+            if (!allowPrivateDraft) return null;
+            // A private onboarding draft cannot claim arbitrary slugs or edit a formerly published site.
+            return await EarlyAccessDrafts.Workspaces(_db, accountId).SingleOrDefaultAsync(workspace => workspace.Id == workspaceId
+                && !_db.EducatorPublicProfiles.Any(profile => profile.WorkspaceId == workspace.Id
+                    && (profile.IsPublished || profile.PublishedAt != null || profile.Slug != workspace.Slug))
+                && !_db.OrganizationSites.Any(site => site.WorkspaceId == workspace.Id
+                    && (site.IsPublished || site.PublishedAt != null || site.Slug != workspace.Slug)), cancellationToken);
         }
 
-        private async Task<IActionResult?> RequireTypeAsync(Guid workspaceId, EducatorWorkspaceType required, CancellationToken cancellationToken)
+        private async Task<IActionResult?> RequireTypeAsync(Guid workspaceId, EducatorWorkspaceType required, CancellationToken cancellationToken) =>
+            RequireType(await ManagedWorkspaceAsync(workspaceId, cancellationToken), required);
+
+        private IActionResult? RequireType(EducatorWorkspace? workspace, EducatorWorkspaceType required)
         {
-            var actual = await ManagedWorkspaceTypeAsync(workspaceId, cancellationToken);
-            if (!actual.HasValue) return Forbid();
-            return actual == required ? null : Conflict(new { message = $"This action requires an {required.ToString().ToLowerInvariant()} workspace." });
+            if (workspace == null) return Forbid();
+            return workspace.Type == required ? null : Conflict(new { message = $"This action requires an {required.ToString().ToLowerInvariant()} workspace." });
         }
 
         private async Task<bool> SlugUnavailableAsync(

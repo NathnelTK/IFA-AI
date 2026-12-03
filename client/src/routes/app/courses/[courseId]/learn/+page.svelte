@@ -8,6 +8,7 @@
   import { renderMarkdown } from '$lib/utils/markdown';
   import CourseChatbot from '$lib/components/CourseChatbot.svelte';
   import AccessibleLessonMedia from '$lib/components/course/AccessibleLessonMedia.svelte';
+  import ProtectedCourseContent from '$lib/components/course/ProtectedCourseContent.svelte';
   import ErrorState from '$lib/components/ui/ErrorState.svelte';
   import LoadingSkeleton from '$lib/components/ui/LoadingSkeleton.svelte';
 
@@ -23,6 +24,7 @@
     progressPercentage: number;
     courseAssistantEnabled: boolean;
     awardsCertificate: boolean;
+    contentProtectionEnabled?: boolean;
     appearance?: CourseAppearanceDto | null;
     modules: Module[];
     progress: Array<{ itemType: string; itemId: string; completedAt?: string }>;
@@ -149,8 +151,10 @@
         <p class="text-xs font-bold uppercase tracking-wide text-ifa-pine">{selectedModule?.title}</p>
         <h2 class="mt-2 text-3xl font-bold text-ifa-text-primary">{selectedLesson.title}</h2>
         <p class="mt-2 text-sm text-ifa-text-muted">{selectedLesson.readingTimeMinutes} min read</p>
-        <AccessibleLessonMedia title={selectedLesson.title} youTubeVideoId={selectedLesson.youTubeVideoId} videoUrl={selectedLesson.videoUrl} captionUrl={selectedLesson.captionUrl} transcriptText={selectedLesson.transcriptText ?? ''} transcriptLanguage={selectedLesson.transcriptLanguage ?? 'en'} />
-        <article class="prose mt-8 max-w-none dark:prose-invert">{@html renderMarkdown(selectedLesson.contentMarkdown)}</article>
+        <ProtectedCourseContent enabled={release.contentProtectionEnabled}>
+          <AccessibleLessonMedia title={selectedLesson.title} youTubeVideoId={selectedLesson.youTubeVideoId} videoUrl={selectedLesson.videoUrl} captionUrl={selectedLesson.captionUrl} transcriptText={selectedLesson.transcriptText ?? ''} transcriptLanguage={selectedLesson.transcriptLanguage ?? 'en'} />
+          <article class="prose mt-8 max-w-none dark:prose-invert">{@html renderMarkdown(selectedLesson.contentMarkdown)}</article>
+        </ProtectedCourseContent>
         <button on:click={completeLesson} disabled={completing || completed(selectedLesson.id)} class="mt-8 inline-flex items-center gap-2 rounded-xl bg-ifa-pine px-5 py-3 text-sm font-bold text-white disabled:opacity-60">
           {#if completing}<Loader2 class="h-4 w-4 animate-spin" />{:else}<CheckCircle2 class="h-4 w-4" />{/if}
           {completed(selectedLesson.id) ? 'Lesson complete' : 'Mark lesson complete'}
@@ -162,6 +166,7 @@
             {#each selectedModule.quizzes as quiz}
               <form class="mt-5 rounded-2xl border border-ifa-border bg-ifa-card p-5" on:submit|preventDefault={() => submitQuiz(quiz)}>
                 <h3 class="font-bold">{quiz.title}</h3>
+                <ProtectedCourseContent enabled={release.contentProtectionEnabled}>
                 {#each quiz.questions as question, questionIndex}
                   <fieldset class="mt-5">
                     <legend class="text-sm font-semibold">{questionIndex + 1}. {question.prompt}</legend>
@@ -172,6 +177,7 @@
                     </div>
                   </fieldset>
                 {/each}
+                </ProtectedCourseContent>
                 {#if quizNotice[quiz.id]}<p role="status" class="mt-4 text-sm text-ifa-text-secondary">{quizNotice[quiz.id]}</p>{/if}
                 <button class="mt-4 inline-flex items-center gap-1 rounded-xl border border-ifa-pine px-4 py-2 text-sm font-bold text-ifa-pine">Submit quiz <ChevronRight class="h-4 w-4" /></button>
               </form>

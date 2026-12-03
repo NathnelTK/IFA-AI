@@ -74,7 +74,8 @@ function buildUrl(path: string, query?: Record<string, QueryValue>): string {
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
 	const headers: Record<string, string> = { Accept: 'application/json' };
 	if (options.body !== undefined) headers['Content-Type'] = 'application/json';
-	if (typeof window !== 'undefined') {
+	// Authentication discovers the current account's memberships; never send a previous account's selection.
+	if (typeof window !== 'undefined' && !path.startsWith('/api/auth/')) {
 		const activeWorkspace = window.localStorage.getItem('witforge.activeWorkspace');
 		if (activeWorkspace) headers['X-Witforge-Workspace'] = activeWorkspace;
 	}

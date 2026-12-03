@@ -60,11 +60,11 @@ public sealed class StudioMaterialPipelineTests : IAsyncLifetime
 
     public async Task DisposeAsync() { _scope.Dispose(); await _provider.DisposeAsync(); await _connection.DisposeAsync(); }
 
-    private StudioCoursesController Controller() => new(Db, _scope.ServiceProvider.GetRequiredService<IPlatformAuthorizationService>(),
-        new AuthoringWorkspaceService(Db, _features), _features, TimeProvider.System, null!, _llm)
+    private StudioCoursesController Controller(Guid? accountId = null) => new(Db, _scope.ServiceProvider.GetRequiredService<IPlatformAuthorizationService>(),
+        new AuthoringWorkspaceService(Db, _features), _features, TimeProvider.System, new CourseReleaseService(Db, TimeProvider.System), _llm)
     {
         ControllerContext = new() { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(new ClaimsIdentity(
-            [new Claim(ClaimTypes.NameIdentifier, _owner.Id.ToString())], "test")) } }
+            [new Claim(ClaimTypes.NameIdentifier, (accountId ?? _owner.Id).ToString())], "test")) } }
     };
 
     private Asset Upload(string type, string name, string purpose = "CourseMaterial")
@@ -176,6 +176,13 @@ public sealed class StudioMaterialPipelineTests : IAsyncLifetime
         _llm.Handler = (call, _) => Task.FromResult(new LlmCompletionResult { Success = true, RawText = call.UserPrompt.StartsWith("Project title:", StringComparison.Ordinal)
             ? JsonSerializer.Serialize(document, JsonSerializerOptions.Web) : "[]" });
         await AnalyzeNextAsync();
+        var reviewed = await Db.AuthoringProjects.SingleAsync();
+        Assert.Equal(AuthoringProjectState.AwaitingSourceReview, reviewed.State);
+        Assert.Empty(await Db.CourseBlueprints.ToListAsync());
+        Assert.Empty(await Db.Modules.ToListAsync());
+        Assert.Empty(await _provider.GetRequiredService<AuthoringJobBackgroundService>().ClaimAsync(default));
+        Assert.IsType<AcceptedResult>(await Controller().ReviewMaterials(reviewed.Id, new(reviewed.Version, []), default));
+        await AnalyzeNextAsync();
         var material = await Db.ProjectSources.ToListAsync();
         Assert.Equal(3, material.Count(source => source.Included && source.Status == "Extracted"));
         Assert.Equal(2, material.Count(source => !source.Included && source.Status == "ReferenceOnly"));
@@ -201,6 +208,150 @@ public sealed class StudioMaterialPipelineTests : IAsyncLifetime
         Assert.Contains(modules[0].Lessons, lesson => lesson.VideoUrl == $"/api/assets/{video.Id}/download");
         Assert.Contains(modules[0].Lessons, lesson => lesson.ContentMarkdown.Contains(textLink));
         Assert.Contains(image.Id.ToString(), Assert.Single(modules[2].Lessons).ContentMarkdown);
+    }
+
+    [Fact]
+    public async Task SourceReviewIsScopedAndAtomicAndOutlineRetryUsesOnlyReviewedEvidence()
+    {
+        _features.Value.ImmutableReleases = true;
+        const string url = "https://material.example.test/current", actual = "The lab log is checked weekly.", stale = "The lab log is checked monthly.";
+        var notes = Upload("text/plain", "old-policy.txt");
+        Db.AssetDerivatives.Add(new AssetDerivative { AssetId = notes.Id, Kind = "ExtractedText", StorageKey = "old-text" });
+        _storage.Text["old-text"] = stale;
+        _web.Text[url] = actual;
+        var outsider = new Learner { Name = "Other educator", Email = "other@example.test" };
+        Db.Learners.Add(outsider);
+        await Db.SaveChangesAsync();
+        var request = Draft(Group("Compare", [url], notes.Id));
+        request.Description = "Review the lab log.";
+        request.LearningObjectives = ["Maintain the lab log."];
+        Assert.IsType<CreatedAtActionResult>(await Controller().Create(request, default));
+        const string finding = "The notes say monthly; the current policy says weekly.";
+        _llm.Handler = (_, _) => Task.FromResult(new LlmCompletionResult { Success = true, RawText = JsonSerializer.Serialize(new[] {
+            new { kind = "Conflict", sourceIndexes = new[] { 0, 1 }, explanation = finding, suggestedResolutions = new[] { "Check which policy is current." } } }) });
+        await AnalyzeNextAsync();
+        var project = await Db.AuthoringProjects.SingleAsync();
+        var version = project.Version;
+        var conflict = await Db.SourceConflicts.SingleAsync();
+        var noteSource = await Db.ProjectSources.SingleAsync(s => s.Url == $"/api/assets/{notes.Id}/download");
+        Assert.Equal(AuthoringProjectState.AwaitingSourceReview, project.State);
+        Assert.Null(conflict.ResolvedAt);
+        var prompt = Assert.Single(_llm.Requests).UserPrompt;
+        Assert.Contains(actual, prompt);
+        Assert.Contains(stale, prompt);
+        var status = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(await Controller().Status(project.CourseId, default)).Value, JsonSerializerOptions.Web);
+        var review = status.GetProperty("sourceReview");
+        Assert.Equal(finding, review.GetProperty("conflicts")[0].GetProperty("explanation").GetString());
+        Assert.Contains(review.GetProperty("sources").EnumerateArray(), s => s.GetProperty("excerpt").GetString() == stale);
+        Assert.True(await StudioMaterials.PublicationBlockedAsync(Db, project.CourseId, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().Publish(project.Id, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().ApproveDraft(project.Id, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().Analyze(project.Id, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().Retry(project.Id, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().Restore(project.Id, default));
+        var blueprint = _scope.ServiceProvider.GetRequiredService<IBlueprintService>();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => blueprint.GenerateAsync(new EducatorProject { Id = project.Id }));
+        Assert.Single(_llm.Requests);
+        Assert.Empty(await Db.CourseBlueprints.ToListAsync());
+        Assert.Empty(await Db.Modules.ToListAsync());
+        var correct = new StudioCoursesController.MaterialReviewRequest(version, [new(conflict.Id, "Exclude", noteSource.Id)]);
+        Assert.IsType<ForbidResult>(await Controller(outsider.Id).ReviewMaterials(project.Id, correct, default));
+        Assert.IsType<ForbidResult>(await Controller(outsider.Id).Status(project.Id, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().ReviewMaterials(project.Id, correct with { Version = version + 1 }, default));
+        Assert.IsType<BadRequestObjectResult>(await Controller().ReviewMaterials(project.Id, new(version, []), default));
+        Assert.IsType<BadRequestObjectResult>(await Controller().ReviewMaterials(project.Id, new(version, [new(Guid.NewGuid(), "Keep")]), default));
+        Assert.IsType<BadRequestObjectResult>(await Controller().ReviewMaterials(project.Id, new(version, [new(conflict.Id, "Exclude", Guid.NewGuid())]), default));
+        Assert.IsType<BadRequestObjectResult>(await Controller().ReviewMaterials(project.Id, new(version, [new(conflict.Id, "Merge")]), default));
+        (await Db.Assets.SingleAsync(a => a.Id == notes.Id)).Status = AssetStatus.Rejected;
+        await Db.SaveChangesAsync();
+        Assert.IsType<ConflictObjectResult>(await Controller().ReviewMaterials(project.Id, new(version, [new(conflict.Id, "Keep")]), default));
+        Assert.Null((await Db.SourceConflicts.AsNoTracking().SingleAsync()).ResolvedAt);
+        Assert.Single(await Db.AuthoringJobs.ToListAsync());
+
+        Assert.IsType<AcceptedResult>(await Controller().ReviewMaterials(project.Id, correct, default));
+        Assert.IsType<ConflictObjectResult>(await Controller().ReviewMaterials(project.Id, correct, default));
+        Assert.False((await Db.ProjectSources.SingleAsync(s => s.Id == noteSource.Id)).Included);
+        Assert.Equal("User", (await Db.SourceConflicts.SingleAsync()).ResolvedBy);
+        Assert.False(await Db.AssetReferences.AnyAsync(r => r.EntityType == nameof(Course) && r.EntityId == project.CourseId && r.AssetId == notes.Id));
+        var job = await Db.AuthoringJobs.SingleAsync(j => j.Kind == StudioMaterials.OutlineJob);
+        job.MaxAttempts = 1;
+        await Db.SaveChangesAsync();
+        _llm.Handler = (_, _) => Task.FromResult(new LlmCompletionResult { Success = true, RawText = "{}" });
+        await AnalyzeNextAsync();
+        Assert.Equal(AuthoringProjectState.Failed, (await Db.AuthoringProjects.SingleAsync()).State);
+        Assert.Empty(await Db.CourseBlueprints.ToListAsync());
+        Assert.IsType<AcceptedResult>(await Controller().Retry(project.Id, default));
+        var document = new CourseBlueprintDocument { Title = "Lab logs", Description = "Log review", Category = "Education", EstimatedDuration = "1h",
+            Modules = [new() { Title = "Review a log", Description = "Checking records", Sources = [new() { Url = url }],
+                Chapters = [new() { Title = "Check frequency", Summary = "Use the current policy", SourceUrls = [url] }] }] };
+        _llm.Handler = (_, _) => Task.FromResult(new LlmCompletionResult { Success = true, RawText = JsonSerializer.Serialize(document, JsonSerializerOptions.Web) });
+        await AnalyzeNextAsync();
+        Assert.All(_llm.Requests.Skip(1), call => { Assert.StartsWith("Project title:", call.UserPrompt); Assert.Contains(actual, call.UserPrompt); Assert.DoesNotContain(stale, call.UserPrompt); });
+        Assert.Single(await Db.SourceConflicts.ToListAsync());
+        Assert.Single(_web.Requests);
+        status = JsonSerializer.SerializeToElement(Assert.IsType<OkObjectResult>(await Controller().Status(project.Id, default)).Value, JsonSerializerOptions.Web);
+        Assert.Equal("Compare", status.GetProperty("outline")[0].GetProperty("title").GetString());
+        Assert.Equal("Check frequency", status.GetProperty("outline")[0].GetProperty("topics")[0].GetString());
+        Assert.True(await StudioMaterials.PublicationBlockedAsync(Db, project.CourseId, default));
+        Assert.Empty(await Db.GenerationJobs.ToListAsync());
+        Assert.IsType<AcceptedResult>(await Controller().ApproveDraft(project.Id, default));
+        var worker = _provider.GetRequiredService<ModuleGenerationBackgroundService>();
+        await worker.RunJobAsync(Assert.Single(await worker.ClaimAsync(default)), default);
+        Db.ChangeTracker.Clear();
+        Assert.DoesNotContain(stale, Assert.Single(_generation.ModuleRequests).ResearchContext);
+        Assert.DoesNotContain(await Db.Lessons.ToListAsync(), l => l.ContentMarkdown.Contains(notes.Id.ToString()));
+        Assert.False(await StudioMaterials.PublicationBlockedAsync(Db, project.CourseId, default));
+        Assert.False((await Db.Courses.SingleAsync()).IsPublished);
+        Assert.Empty(await Db.CourseReleases.ToListAsync());
+        Assert.IsType<OkObjectResult>(await Controller().Publish(project.Id, default));
+        Assert.True((await Db.Courses.SingleAsync()).IsPublished);
+        Assert.Single(await Db.CourseReleases.ToListAsync());
+    }
+
+    [Fact]
+    public async Task RetryPreservesAnInterruptedFindingAndKeepNotesReachOnlyReviewedGeneration()
+    {
+        const string url = "https://material.example.test/policy";
+        Assert.IsType<CreatedAtActionResult>(await Controller().Create(Draft(Group("Policy", [url])), default));
+        var p = await Db.AuthoringProjects.SingleAsync();
+        var source = await Db.ProjectSources.SingleAsync();
+        source.Status = "Extracted";
+        source.ExtractedContent = "The appendix is a historical timeline.";
+        var saved = new SourceConflict { ProjectId = p.Id, Kind = "Unrelated", SourceIds = source.Id.ToString(), Explanation = "The appendix contains a timeline rather than policy instructions." };
+        Db.SourceConflicts.Add(saved);
+        (await Db.AuthoringJobs.SingleAsync()).State = AuthoringJobState.Failed;
+        p.State = AuthoringProjectState.Failed;
+        await Db.SaveChangesAsync();
+        Assert.IsType<AcceptedResult>(await Controller().Retry(p.Id, default));
+        await AnalyzeNextAsync();
+        Assert.Empty(_web.Requests);
+        Assert.Empty(_llm.Requests);
+        p = await Db.AuthoringProjects.SingleAsync();
+        Assert.Equal(AuthoringProjectState.AwaitingSourceReview, p.State);
+        Assert.Equal(saved.Id, (await Db.SourceConflicts.SingleAsync()).Id);
+        Assert.IsType<BadRequestObjectResult>(await Controller().ReviewMaterials(p.Id, new(p.Version, [new(saved.Id, "Exclude", source.Id)]), default));
+        const string note = "Present the timeline as historical context.";
+        Assert.IsType<AcceptedResult>(await Controller().ReviewMaterials(p.Id, new(p.Version, [new(saved.Id, "Keep", Note: note)]), default));
+
+        // A retained finding arriving before the outline job runs must not be silently ignored, even on manual retry.
+        var late = new SourceConflict { ProjectId = p.Id, Kind = "Unrelated", SourceIds = source.Id.ToString(), Explanation = "Review the appendix's relevance to the module." };
+        Db.SourceConflicts.Add(late);
+        await Db.SaveChangesAsync();
+        await AnalyzeNextAsync();
+        p = await Db.AuthoringProjects.SingleAsync();
+        Assert.Equal(AuthoringProjectState.Failed, p.State);
+        Assert.Empty(_llm.Requests);
+        Assert.IsType<ConflictObjectResult>(await Controller().Retry(p.Id, default));
+        Assert.IsType<AcceptedResult>(await Controller().ReviewMaterials(p.Id, new(p.Version, [new(late.Id, "Keep")]), default));
+        var document = new CourseBlueprintDocument { Title = "Policy", Description = "Historical context", Category = "Education", EstimatedDuration = "1h",
+            Modules = [new() { Title = "Policy", Description = "Read the appendix", Sources = [new() { Url = url }], Chapters = [new() { Title = "Timeline", Summary = "Read the timeline", SourceUrls = [url] }] }] };
+        _llm.Handler = (_, _) => Task.FromResult(new LlmCompletionResult { Success = true, RawText = JsonSerializer.Serialize(document, JsonSerializerOptions.Web) });
+        await AnalyzeNextAsync();
+        Assert.Contains(note, Assert.Single(_llm.Requests).UserPrompt);
+        Assert.IsType<AcceptedResult>(await Controller().ApproveDraft(p.Id, default));
+        var worker = _provider.GetRequiredService<ModuleGenerationBackgroundService>();
+        await worker.RunJobAsync(Assert.Single(await worker.ClaimAsync(default)), default);
+        Assert.Contains(note, Assert.Single(_generation.ModuleRequests).ResearchContext);
     }
 
     [Fact]
@@ -296,6 +447,7 @@ public sealed class StudioMaterialPipelineTests : IAsyncLifetime
     private sealed class SourceHttp : HttpMessageHandler, IHttpClientFactory
     {
         public List<string> Requests { get; } = [];
+        public Dictionary<string, string> Text { get; } = [];
         public string? Unavailable { get; set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -303,7 +455,7 @@ public sealed class StudioMaterialPipelineTests : IAsyncLifetime
             var url = request.RequestUri!.AbsoluteUri;
             Requests.Add(url);
             return Task.FromResult(new HttpResponseMessage(url == Unavailable ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK)
-                { Content = new StringContent("public article content", Encoding.UTF8, url.EndsWith("/stream") ? "video/mp4" : "text/plain") });
+                { Content = new StringContent(Text.GetValueOrDefault(url, "public article content"), Encoding.UTF8, url.EndsWith("/stream") ? "video/mp4" : "text/plain") });
         }
     }
 

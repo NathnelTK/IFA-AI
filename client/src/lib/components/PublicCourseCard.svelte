@@ -11,9 +11,6 @@
 
   let bookmarked = false;
   $: cover = resolveCover(course.thumbnail, course.title);
-  $: priceLabel = course.isPaid
-    ? `${(course.currency || 'ETB')} ${Number(course.priceAmount ?? 0).toLocaleString()}`
-    : '';
 </script>
 
 <div class="bg-ifa-card rounded-2xl border border-ifa-border overflow-hidden hover:shadow-elevated transition group">
@@ -44,11 +41,6 @@
       <span class="px-2 py-1 bg-black/70 text-white text-xs font-semibold rounded-full">
         {course.level}
       </span>
-      {#if priceLabel}
-        <span class="px-2 py-1 bg-ifa-pine text-white text-xs font-bold rounded-full shadow">
-          {priceLabel}
-        </span>
-      {/if}
     </div>
   </div>
 
@@ -98,7 +90,7 @@
       disabled={busy || course.enrollmentStatus === 'PendingApproval' || course.enrollmentStatus === 'Rejected'}
       class="w-full py-2.5 bg-ifa-pine text-white rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-800 transition disabled:opacity-50"
     >
-      <span>{enrollmentLabel || (isEnrolled ? 'Continue' : course.isPaid ? 'Buy & Enroll' : 'Enroll Now')}</span>
+      <span>{enrollmentLabel || (isEnrolled ? 'Continue' : course.isPaid ? 'Enrollment paused' : 'Enroll Now')}</span>
       <ArrowRight class="w-3 h-3" />
     </button>
   </div>

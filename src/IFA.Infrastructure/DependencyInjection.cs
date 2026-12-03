@@ -59,6 +59,7 @@ namespace IFA.Infrastructure
             services.AddScoped<ICourseReleaseService, CourseReleaseService>();
             services.AddScoped<IReleaseProgressService, ReleaseProgressService>();
             services.AddSingleton(TimeProvider.System);
+            services.Configure<WorkerOptions>(configuration.GetSection(WorkerOptions.SectionName));
             services.AddOptions<FeatureOptions>()
                 .Bind(configuration.GetSection(FeatureOptions.SectionName))
                 .Validate(options => !options.Workspaces || options.OpaqueSessions,
@@ -199,6 +200,8 @@ namespace IFA.Infrastructure
             services.AddSingleton<IObjectStorageService, R2ObjectStorageService>();
             services.AddSingleton<IMalwareScanner, ClamAvMalwareScanner>();
             services.AddSingleton<IAssetContentExtractor, AssetContentExtractor>();
+            services.AddOptions<LocalWhisperOptions>().Bind(configuration.GetSection("LocalWhisper"));
+            services.AddSingleton<ILocalVideoTranscriber, LocalVideoTranscriber>();
             services.AddHttpClient<IImageOcrService, ImageOcrService>((provider, client) =>
             {
                 var options = provider.GetRequiredService<IOptions<OcrOptions>>().Value;
@@ -320,7 +323,6 @@ namespace IFA.Infrastructure
             IConfiguration configuration)
         {
             services.AddOptions<WorkerOptions>()
-                .Bind(configuration.GetSection(WorkerOptions.SectionName))
                 .Validate(options => options.Generation.MaxInFlight is >= 1 and <= 32,
                     "Workers:Generation:MaxInFlight must be between 1 and 32.")
                 .Validate(options => options.Generation.LeaseSeconds > options.Generation.HeartbeatSeconds,

@@ -29,6 +29,7 @@ namespace IFA.API.Authentication
         public const string ClientKeyItem = "BffClientKey";
 
         private readonly IOpaqueSessionService _sessions;
+        private readonly IHostPolicyService _hosts;
         private readonly ApplicationDbContext _db;
         private readonly AuthOptions _authOptions;
         private readonly TimeProvider _timeProvider;
@@ -38,12 +39,14 @@ namespace IFA.API.Authentication
             ILoggerFactory logger,
             System.Text.Encodings.Web.UrlEncoder encoder,
             IOpaqueSessionService sessions,
+            IHostPolicyService hosts,
             ApplicationDbContext db,
             IOptions<AuthOptions> authOptions,
             TimeProvider timeProvider)
             : base(options, logger, encoder)
         {
             _sessions = sessions;
+            _hosts = hosts;
             _db = db;
             _authOptions = authOptions.Value;
             _timeProvider = timeProvider;
@@ -96,6 +99,10 @@ namespace IFA.API.Authentication
             if (!ValidSignature(canonical, signature))
             {
                 return AuthenticateResult.Fail("The internal authentication signature is invalid.");
+            }
+            if (siteScope == AuthSiteScope.Public && !await _hosts.IsAllowedAsync(host, siteScope, Context.RequestAborted))
+            {
+                return AuthenticateResult.Fail("This public host is not enabled.");
             }
 
             var nonceHash = SHA256.HashData(Encoding.UTF8.GetBytes($"{host}\n{timestampValue}\n{nonce}\n{clientKey}"));

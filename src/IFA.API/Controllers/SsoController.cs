@@ -131,7 +131,8 @@ namespace IFA.API.Controllers
                 && candidate.ConsumedAt == null
                 && candidate.ExpiresAt > now,
                 cancellationToken);
-            if (code == null || !PkceMatches(request.CodeVerifier, code.CodeChallenge))
+            if (code == null || !PkceMatches(request.CodeVerifier, code.CodeChallenge)
+                || !await _hostPolicy.IsAllowedAsync(code.TargetHost, code.TargetSiteScope, cancellationToken))
             {
                 return BadRequest(new { code = "invalid_authorization_code" });
             }

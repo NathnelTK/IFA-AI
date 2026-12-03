@@ -60,32 +60,54 @@ public static class CourseAccess
             : null;
     }
 
+    internal static bool RequiresInvitation(Course course) => course.Visibility == "Private" || course.EnrollmentMode == "InviteOnly";
+
     public static async Task<(Course Course, CourseShareInvite? Invite)> ResolveShareAsync(
-        IApplicationDbContext context, string shareCode, CancellationToken ct = default)
+        IApplicationDbContext context, string shareCode, CancellationToken ct = default, Guid? recipientId = null)
     {
-        if (string.IsNullOrWhiteSpace(shareCode) || shareCode.Length > 128)
+        if (string.IsNullOrWhiteSpace(shareCode) || shareCode.Length > 128 ||
+            shareCode.StartsWith(CourseSharingService.DigestPrefix, StringComparison.OrdinalIgnoreCase))
             throw new CourseAccessException(404, "Invalid or expired share code.");
 
+        var digest = CourseSharingService.Digest(shareCode);
         var invite = await context.CourseShareInvites.AsNoTracking().Include(i => i.Course)
-            .FirstOrDefaultAsync(i => i.ShareCode == shareCode, ct);
+            .FirstOrDefaultAsync(i => i.ShareCode == digest || (i.RecipientEmail == null && i.ShareCode == shareCode), ct);
         if (invite != null)
         {
-            var invitedCourse = invite.Course;
-            if (invitedCourse == null || !invitedCourse.IsPublished || invite.CreatedAt < DateTime.UtcNow.AddDays(-7) ||
-                ((invitedCourse.Visibility == "Private" || invitedCourse.EnrollmentMode == "InviteOnly") &&
-                 !await CanManageCourseAsync(context, invitedCourse, invite.SenderLearnerId, ct)))
-                throw new CourseAccessException(404, "Invalid or expired share code.");
-            return (invitedCourse, invite);
+            await RequireUsableInviteAsync(context, invite.Course!, invite, recipientId, ct);
+            return (invite.Course!, invite);
         }
 
-        var course = await context.Courses.AsNoTracking().FirstOrDefaultAsync(c => c.ShareCode == shareCode && c.IsPublished &&
+        var course = await context.Courses.AsNoTracking().FirstOrDefaultAsync(c => c.ShareCode == shareCode && c.IsPublished && !c.IsArchived &&
+            (c.EnrollmentMode == "Open" || c.EnrollmentMode == "ApprovalRequired") &&
             (c.Visibility == "Public" || c.Visibility == "Unlisted"), ct)
             ?? throw new CourseAccessException(404, "Invalid or expired share code.");
         return (course, null);
     }
 
+    private static async Task RequireUsableInviteAsync(IApplicationDbContext context, Course course, CourseShareInvite invite,
+        Guid? recipientId, CancellationToken ct)
+    {
+        if (!course.IsPublished || course.IsArchived || invite.IsAccepted || invite.CreatedAt <= DateTime.UtcNow.AddDays(-7) ||
+            course.Visibility is not ("Public" or "Unlisted" or "Private") || course.EnrollmentMode is not ("Open" or "ApprovalRequired" or "InviteOnly"))
+            throw new CourseAccessException(404, "Invalid, used or expired invitation.");
+        if (!RequiresInvitation(course) && invite.RecipientEmail == null) return;
+        // Never upgrade a previously issued public bearer link into a private invitation.
+        if (string.IsNullOrWhiteSpace(invite.RecipientEmail) || !invite.ShareCode.StartsWith(CourseSharingService.DigestPrefix, StringComparison.Ordinal) ||
+            !await CanIssueInvitationAsync(context, course, invite.SenderLearnerId, ct))
+            throw new CourseAccessException(404, "Invalid, used or expired invitation.");
+        if (!recipientId.HasValue)
+            throw new CourseAccessException(401, "Sign in with the verified email address that received this invitation.");
+        // Legacy registration/backfill set EmailVerifiedAt = CreatedAt without mailbox verification.
+        var verifiedEmail = await context.Learners.Where(l => l.Id == recipientId && l.DisabledAt == null && l.EmailVerifiedAt != null &&
+                (l.EmailVerifiedAt > l.CreatedAt || l.GoogleSubject != null))
+            .Select(l => l.Email).SingleOrDefaultAsync(ct);
+        if (!string.Equals(verifiedEmail?.Trim(), invite.RecipientEmail, StringComparison.OrdinalIgnoreCase))
+            throw new CourseAccessException(403, "Use the account with the invited, verified email address.");
+    }
+
     public static async Task<CourseEnrollment> EnrollAsync(
-        IApplicationDbContext context, Guid courseId, Guid learnerId, Guid? inviteId = null, CancellationToken ct = default)
+        IApplicationDbContext context, Guid courseId, Guid learnerId, Guid? inviteId = null, CancellationToken ct = default, bool paymentsEnabled = false)
     {
         await using var transaction = await BeginMutationAsync(context, ct);
         if (learnerId == Guid.Empty || !await context.Learners.AnyAsync(l => l.Id == learnerId, ct))
@@ -97,6 +119,21 @@ public static class CourseAccess
             throw new CourseAccessException(403, "Owners can preview their course without creating a learner enrollment.");
         if (!course.IsPublished)
             throw new CourseAccessException(409, "This course is not published for enrollment.");
+        if (course.IsPaid && !paymentsEnabled && access.Enrollment?.Status != "Active")
+            throw new CourseAccessException(409, "Enrollment for this paid course is paused during early access.");
+
+        if (inviteId.HasValue)
+        {
+            if (transaction == null) throw new CourseAccessException(503, "Invitation redemption requires transactional storage.");
+            var invite = await context.CourseShareInvites.AsNoTracking().SingleOrDefaultAsync(i => i.Id == inviteId && i.CourseId == courseId, ct)
+                ?? throw new CourseAccessException(404, "Invalid, used or expired invitation.");
+            await RequireUsableInviteAsync(context, course, invite, learnerId, ct);
+            // Claim inside the enrollment transaction, including when the recipient is already enrolled.
+            var cutoff = DateTime.UtcNow.AddDays(-7);
+            if (await context.CourseShareInvites.Where(i => i.Id == invite.Id && !i.IsAccepted && i.CreatedAt > cutoff)
+                    .ExecuteUpdateAsync(update => update.SetProperty(i => i.IsAccepted, true), ct) != 1)
+                throw new CourseAccessException(409, "This invitation is no longer available.");
+        }
 
         // Existing pending requests never become Active merely by following a different link.
         if (access.Enrollment != null)
@@ -107,25 +144,10 @@ public static class CourseAccess
             return access.Enrollment;
         }
 
-        CourseShareInvite? invite = null;
-        if (inviteId.HasValue)
-        {
-            invite = await context.CourseShareInvites.FirstOrDefaultAsync(i => i.Id == inviteId && i.CourseId == courseId, ct);
-            if (invite == null || invite.IsAccepted || invite.CreatedAt < DateTime.UtcNow.AddDays(-7))
-                throw new CourseAccessException(400, "Invalid, used or expired invitation.");
-            if (!string.IsNullOrWhiteSpace(invite.RecipientEmail))
-            {
-                var email = await context.Learners.Where(l => l.Id == learnerId).Select(l => l.Email).SingleAsync(ct);
-                if (!string.Equals(email, invite.RecipientEmail.Trim(), StringComparison.OrdinalIgnoreCase))
-                    throw new CourseAccessException(403, "This invitation is for a different learner.");
-            }
-        }
-
-        var ownerInvite = invite != null && await CanManageCourseAsync(context, course, invite.SenderLearnerId, ct);
         if (course.Visibility is not ("Public" or "Unlisted" or "Private") ||
             course.EnrollmentMode is not ("Open" or "ApprovalRequired" or "InviteOnly"))
             throw new CourseAccessException(409, "The course enrollment settings need educator review.");
-        if ((course.Visibility == "Private" || course.EnrollmentMode == "InviteOnly") && !ownerInvite)
+        if (RequiresInvitation(course) && !inviteId.HasValue)
             throw new CourseAccessException(403, "An unused owner-issued invitation is required to enroll.");
 
         var now = DateTime.UtcNow;
@@ -176,24 +198,28 @@ public static class CourseAccess
             MetadataJson = System.Text.Json.JsonSerializer.Serialize(new { enrollment.Status, enrollment.CohortId }),
             OccurredAt = now
         });
-        if (invite != null) invite.IsAccepted = true;
         await context.SaveChangesAsync(ct);
         if (transaction != null) await transaction.CommitAsync(ct);
         return enrollment;
     }
 
+    internal static async Task<bool> CanIssueInvitationAsync(IApplicationDbContext context, Course course, Guid senderId, CancellationToken ct) =>
+        await context.Learners.AnyAsync(l => l.Id == senderId && l.DisabledAt == null, ct) &&
+        await CanManageCourseAsync(context, course, senderId, ct, requireEducatorGrant: true);
+
     private static async Task<bool> CanManageCourseAsync(
         IApplicationDbContext context,
         Course course,
         Guid accountId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool requireEducatorGrant = false)
     {
         if (!course.WorkspaceId.HasValue)
         {
             return course.CreatorLearnerId == accountId;
         }
 
-        var workspace = await context.EducatorWorkspaces.SingleOrDefaultAsync(
+        var workspace = await context.EducatorWorkspaces.AsNoTracking().SingleOrDefaultAsync(
             candidate => candidate.Id == course.WorkspaceId.Value,
             cancellationToken);
         if (workspace == null || workspace.Status != EducatorWorkspaceStatus.Verified)
@@ -210,7 +236,9 @@ public static class CourseAccess
                 cancellationToken);
         }
 
-        var membership = await context.WorkspaceMemberships.SingleOrDefaultAsync(candidate =>
+        if (requireEducatorGrant && !await context.AccountRoleGrants.AnyAsync(g => g.AccountId == accountId &&
+            g.Role == AccountRoleKind.Educator && g.IsActive && g.RevokedAt == null, cancellationToken)) return false;
+        var membership = await context.WorkspaceMemberships.AsNoTracking().SingleOrDefaultAsync(candidate =>
             candidate.WorkspaceId == course.WorkspaceId.Value
             && candidate.AccountId == accountId
             && candidate.State == WorkspaceMembershipState.Active,

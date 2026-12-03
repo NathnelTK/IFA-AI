@@ -47,7 +47,7 @@ namespace IFA.Infrastructure.Services
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            if (!_options.Domains.Enabled || !_features.PublicPresence)
+            if (!_options.Domains.Enabled || !_features.PublicPresence || !_features.CustomDomains)
             {
                 return;
             }
@@ -55,12 +55,9 @@ namespace IFA.Infrastructure.Services
             {
                 try
                 {
-                    if (_features.CustomDomains)
+                    foreach (var lease in await ClaimDomainsAsync(stoppingToken))
                     {
-                        foreach (var lease in await ClaimDomainsAsync(stoppingToken))
-                        {
-                            await VerifyDomainAsync(lease, stoppingToken);
-                        }
+                        await VerifyDomainAsync(lease, stoppingToken);
                     }
                     foreach (var lease in await ClaimExternalSitesAsync(stoppingToken))
                     {
